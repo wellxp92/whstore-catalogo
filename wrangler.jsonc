@@ -1,5 +1,5 @@
 {
-  "name": "whstore-catalogo",
+  "name": "whstore",
   "compatibility_date": "2026-11-21",
   "assets": {
     "directory": "./dist",
