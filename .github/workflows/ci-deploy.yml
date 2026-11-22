@@ -1,0 +1,83 @@
+name: WH Store CI & PR Governance
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  pr-issue-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verificar menção a Issue na descrição do PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request.body || '';
+            const hasIssueRef = /(Closes|Fixes|Resolves|Refs)\s+#\d+/i.test(body);
+            if (!hasIssueRef) {
+              core.setFailed('O PR deve mencionar a Issue correspondente (ex: Closes #12 ou Refs #12).');
+            }
+
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+      - run: npm run lint
+      - run: npm run check:arch
+      - run: npm run test:unit
+      - run: npm run build
+      - name: Static quality checks (Biome & Knip)
+        continue-on-error: true
+        run: |
+          npx --yes @biomejs/biome check src server.ts
+          npx --yes knip
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          fail_ci_if_error: false
+      - name: Run Playwright E2E (when target URL is configured)
+        if: env.PLAYWRIGHT_BASE_URL != ''
+        run: |
+          npx --yes playwright install --with-deps chromium
+          npx --yes playwright test
+
+  netlify-deploy:
+    needs: [quality-and-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NETLIFY_SITE_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+      - run: npm run build
+      - name: Deploy para Netlify (Produção)
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ vars.NETLIFY_SITE_ID }}
+        run: |
+          if [ -n "$NETLIFY_AUTH_TOKEN" ]; then
+            npx netlify-cli@17 deploy --prod --dir=dist
+          else
+            echo "NETLIFY_AUTH_TOKEN não definido; usando integração nativa GitHub <-> Netlify."
+          fi

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "entry": ["server.ts", "src/main.tsx", "tests/**/*.test.ts", "tests/e2e/**/*.spec.mjs"],
+  "project": ["src/**/*.{ts,tsx}", "server.ts", "scripts/**/*.mjs"],
+  "ignoreDependencies": ["@tailwindcss/vite", "autoprefixer", "tsx"]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "WH Store Architecture Contract",
+  "rules": [
+    {
+      "id": "no-server-imports-in-client",
+      "description": "Frontend src/components, src/pages, src/context must not import src/db or src/server",
+      "sourceGlob": "src/{components,pages,context}/**/*.{ts,tsx}",
+      "forbiddenPatterns": ["from '.*db/", "from '.*server/", "process\\.env\\.ADMIN_ACCESS_PASSWORD", "process\\.env\\.ADMIN_SESSION_SECRET"]
+    },
+    {
+      "id": "no-hardcoded-admin-pin-in-src",
+      "description": "Client code must never contain hardcoded admin PINs or service_role keys",
+      "sourceGlob": "src/**/*.{ts,tsx}",
+      "forbiddenPatterns": ["DEFAULT_ADMIN_PIN", "service_role"]
+    },
+    {
+      "id": "public-catalog-no-admin-fetch",
+      "description": "Public catalog components must not invoke /api/admin/ endpoints",
+      "sourceGlob": "src/components/*.tsx",
+      "forbiddenPatterns": ["/api/admin/"]
+    }
+  ]
+}

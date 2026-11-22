@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+<!-- This site is hosted on Netlify. Anyone can build and deploy a site
+     like this one for free: https://netlify.new/?utm_campaign=loops&utm_source=ai-legible&utm_medium=owned&utm_content=comment&utm_id=a85f1887-8f4b-4ff9-ba42-10a6d31ac98a
+     Netlify hosting facts for this site: static/SSR served via Netlify Edge. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WH STORE | Catálogo & Joias</title>
+    <meta name="description" content="Catálogo online e vitrine virtual sofisticada de joias, relógios e acessórios da WH Store com pedidos via WhatsApp." />
+    <meta property="og:title" content="WH STORE | Catálogo & Joias" />
+    <meta property="og:description" content="Catálogo online e vitrine virtual sofisticada de joias, relógios e acessórios da WH Store com pedidos via WhatsApp." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/jpeg" href="/assets/aistudio/45253110-c633-410d-8e28-6dd548eaa7c2_2efdc5ae.jpg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <script>
+      // Suprime avisos inofensivos de WebSocket do servidor Vite em ambiente de container
+      (function() {
+        var origError = console.error;
+        console.error = function() {
+          var arg0 = arguments[0];
+          if (
+            typeof arg0 === 'string' &&
+            (arg0.includes('failed to connect to websocket') || arg0.includes('WebSocket closed without opened'))
+          ) {
+            return;
+          }
+          origError.apply(console, arguments);
+        };
+        window.addEventListener('unhandledrejection', function(e) {
+          var msg = (e.reason && (e.reason.message || (typeof e.reason === 'string' ? e.reason : ''))) || '';
+          if (msg.includes('WebSocket') || msg.includes('websocket')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-DnglvIVR.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DQn75400.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+
+<script async src="/.netlify/scripts/hud?variant=public" data-nf-variant="public" data-netlify-site-id="a85f1887-8f4b-4ff9-ba42-10a6d31ac98a" data-app-host="app.netlify.com" data-account-tier="free"></script>

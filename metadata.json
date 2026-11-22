@@ -1,0 +1,6 @@
+{
+  "name": "WH Store — Catálogo & Gestão Comercial",
+  "description": "Catálogo público integrado com WhatsApp e painel administrativo completo para gestão de joias em prata 925, peças banhadas a ouro 18k e relógios.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

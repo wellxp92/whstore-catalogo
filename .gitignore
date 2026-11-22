@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+.netlify/
+.wrangler/
+playwright-report/
+test-results/
+.DS_Store
+*.log
+.env*
+!.env.example

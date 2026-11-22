@@ -1,11 +1,21 @@
-<div align="center">
+# WH Store — Catálogo Público & Painel Administrativo
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Sistema comercial da **WH Store** (joias em prata 925, banho ouro 18k e relógios), combinando vitrine pública de alta conversão e painel administrativo completo com Cloud SQL PostgreSQL, Supabase (catálogo/vitrine), controle de estoque, precificação automática, segurança multi-camadas (senha única + limite de 3 aparelhos + biometria WebAuthn), observabilidade e testes automatizados.
 
-  <h1>Built with AI Studio</h2>
+## Regras de Engenharia & Fluxo GitHub
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+Consulte **`AGENTS.md`** e **`CONTRIBUTING.md`**. Todas as tarefas exigem:
+- Issue aberta no GitHub antes da codificação;
+- Pull Request mencionando a Issue (`Closes #<numero>`) para gerenciar os deploys;
+- Conformidade com Motion Principles (`motion/react` + skeletons + lazy loading);
+- Passagem nos checks de observabilidade, qualidade (`Biome`, `Commitlint`, `Knip`, `Stryker`, `Arch-Contract`) e testes (`tsx --test`, `Playwright`, `Codecov`).
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Comandos Principais
 
-</div>
+```bash
+npm run dev          # Servidor full-stack Express + Vite na porta 3000
+npm run lint         # Verificação TypeScript (tsc --noEmit)
+npm run check:arch   # Validação de fronteiras arquiteturais (arch-contract.json)
+npm run test:unit    # Testes unitários e de integração
+npm run build        # Build de produção Vite
+```

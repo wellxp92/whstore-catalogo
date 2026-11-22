@@ -1,0 +1,256 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  }
+
+  body {
+    background-color: #FFFFFF;
+    color: #111111;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Invisible scrollbar utility for mobile carousels and category bars */
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Custom minimal monochrome scrollbar (public storefront & light mode) */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #F5F5F5;
+}
+::-webkit-scrollbar-thumb {
+  background: #D4D4D4;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #737373;
+}
+
+/* Scoped Dark Mode exclusively for WH Store Admin Panel */
+.wh-admin-dark {
+  color-scheme: dark;
+}
+
+.wh-admin-dark .bg-white {
+  background-color: #18181b;
+}
+
+.wh-admin-dark .bg-zinc-50 {
+  background-color: #09090b;
+}
+
+.wh-admin-dark .bg-zinc-50\/50 {
+  background-color: rgba(24, 24, 27, 0.7);
+}
+
+.wh-admin-dark .bg-zinc-100 {
+  background-color: #27272a;
+}
+
+.wh-admin-dark .bg-zinc-200\/70 {
+  background-color: #18181b;
+  border: 1px solid #27272a;
+}
+
+.wh-admin-dark .bg-zinc-200\/70 .bg-white {
+  background-color: #27272a;
+  color: #fafafa;
+}
+
+.wh-admin-dark .border-zinc-200,
+.wh-admin-dark .border-zinc-200\/80,
+.wh-admin-dark .border-zinc-300,
+.wh-admin-dark .border-zinc-100 {
+  border-color: #27272a;
+}
+
+.wh-admin-dark .border-zinc-900 {
+  border-color: #3f3f46;
+}
+
+.wh-admin-dark .border-zinc-950 {
+  border-color: #a1a1aa;
+}
+
+.wh-admin-dark .divide-zinc-100 > :not(:last-child),
+.wh-admin-dark .divide-zinc-200 > :not(:last-child) {
+  border-color: #27272a;
+}
+
+.wh-admin-dark .text-zinc-950,
+.wh-admin-dark .text-zinc-900 {
+  color: #fafafa;
+}
+
+.wh-admin-dark .text-zinc-800 {
+  color: #e4e4e7;
+}
+
+.wh-admin-dark .text-zinc-700 {
+  color: #d4d4d8;
+}
+
+.wh-admin-dark .text-zinc-600,
+.wh-admin-dark .text-zinc-500 {
+  color: #a1a1aa;
+}
+
+.wh-admin-dark .hover\:bg-zinc-50:hover,
+.wh-admin-dark .hover\:bg-zinc-50\/70:hover,
+.wh-admin-dark .hover\:bg-zinc-100:hover {
+  background-color: #27272a;
+}
+
+.wh-admin-dark .hover\:bg-zinc-200:hover {
+  background-color: #3f3f46;
+}
+
+.wh-admin-dark .hover\:text-zinc-950:hover,
+.wh-admin-dark .hover\:text-zinc-900:hover {
+  color: #ffffff;
+}
+
+.wh-admin-dark .hover\:border-zinc-300:hover,
+.wh-admin-dark .hover\:border-zinc-400:hover {
+  border-color: #52525b;
+}
+
+.wh-admin-dark .focus\:border-zinc-950:focus {
+  border-color: #a1a1aa;
+}
+
+/* Primary action buttons in admin content */
+.wh-admin-dark button.bg-zinc-950,
+.wh-admin-dark a.bg-zinc-950 {
+  background-color: #f4f4f5;
+  color: #09090b;
+}
+
+.wh-admin-dark button.bg-zinc-950:hover,
+.wh-admin-dark a.bg-zinc-950:hover {
+  background-color: #ffffff;
+  color: #09090b;
+}
+
+/* Chart bars in dark admin */
+.wh-admin-dark .wh-chart-bar {
+  background-color: #e4e4e7;
+}
+
+.wh-admin-dark .wh-chart-bar-hover {
+  background-color: #fbbf24;
+}
+
+/* Semantic badges & status accents in dark admin */
+.wh-admin-dark .bg-amber-50,
+.wh-admin-dark .bg-amber-50\/70,
+.wh-admin-dark .bg-amber-50\/80 {
+  background-color: rgba(245, 158, 11, 0.12);
+}
+
+.wh-admin-dark .border-amber-200,
+.wh-admin-dark .border-amber-200\/80,
+.wh-admin-dark .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.wh-admin-dark .text-amber-600,
+.wh-admin-dark .text-amber-700,
+.wh-admin-dark .text-amber-900,
+.wh-admin-dark .text-amber-950 {
+  color: #fbbf24;
+}
+
+.wh-admin-dark .hover\:bg-amber-100:hover,
+.wh-admin-dark .hover\:bg-amber-100\/70:hover {
+  background-color: rgba(245, 158, 11, 0.2);
+}
+
+.wh-admin-dark .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.12);
+}
+
+.wh-admin-dark .border-emerald-200 {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.wh-admin-dark .text-emerald-600,
+.wh-admin-dark .text-emerald-700,
+.wh-admin-dark .text-emerald-800 {
+  color: #34d399;
+}
+
+.wh-admin-dark .hover\:bg-emerald-100:hover {
+  background-color: rgba(16, 185, 129, 0.2);
+}
+
+.wh-admin-dark .bg-red-50 {
+  background-color: rgba(239, 68, 68, 0.14);
+}
+
+.wh-admin-dark .border-red-200 {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.wh-admin-dark .text-red-600,
+.wh-admin-dark .text-red-700,
+.wh-admin-dark .text-red-800 {
+  color: #f87171;
+}
+
+.wh-admin-dark .hover\:bg-red-50:hover,
+.wh-admin-dark .hover\:bg-red-100:hover {
+  background-color: rgba(239, 68, 68, 0.22);
+}
+
+/* Native form controls in dark admin */
+.wh-admin-dark input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.wh-admin-dark select,
+.wh-admin-dark textarea {
+  background-color: #09090b;
+  color: #f4f4f5;
+  border-color: #3f3f46;
+}
+
+.wh-admin-dark input::placeholder,
+.wh-admin-dark textarea::placeholder {
+  color: #71717a;
+}
+
+.wh-admin-dark ::-webkit-scrollbar-track {
+  background: #18181b;
+}
+
+.wh-admin-dark ::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+}
+
+.wh-admin-dark ::-webkit-scrollbar-thumb:hover {
+  background: #52525b;
+}
+
