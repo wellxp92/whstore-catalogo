@@ -28,10 +28,12 @@ export function CustomersView() {
   const [customerOrders, setCustomerOrders] = useState<OrderRecord[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
 
+  const [editName, setEditName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editPreferences, setEditPreferences] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const loadCustomers = useCallback(async () => {
     setLoading(true);
@@ -52,9 +54,11 @@ export function CustomersView() {
 
   const openCustomerHistory = async (cust: CustomerSummaryRecord) => {
     setSelectedCustomer(cust);
+    setEditName(cust.name || '');
     setEditPhone(cust.phone || '');
     setEditPreferences(cust.preferences || '');
     setEditNotes(cust.notes || '');
+    setProfileError(null);
     setLoadingOrders(true);
     try {
       const data = await apiFetch<{ orders: OrderRecord[] }>(
@@ -71,11 +75,18 @@ export function CustomersView() {
   const handleSaveCustomerProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCustomer) return;
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
+      setProfileError('Informe o nome do cliente.');
+      return;
+    }
     setSavingProfile(true);
+    setProfileError(null);
     try {
       await apiFetch(`/api/admin/customers/${selectedCustomer.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
+          name: trimmedName,
           phone: editPhone,
           preferences: editPreferences,
           notes: editNotes,
@@ -86,12 +97,16 @@ export function CustomersView() {
         prev
           ? {
               ...prev,
+              name: trimmedName,
               phone: editPhone.replace(/\D/g, ''),
               preferences: editPreferences,
               notes: editNotes,
             }
           : null
       );
+      setCustomerOrders((prev) => prev.map((o) => ({ ...o, customerName: trimmedName })));
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Erro ao atualizar dados do cliente.');
     } finally {
       setSavingProfile(false);
     }
@@ -105,7 +120,8 @@ export function CustomersView() {
       c.name.toLowerCase().includes(q) ||
       c.phone.includes(q) ||
       c.pieceTypesSummary.toLowerCase().includes(q) ||
-      c.preferences.toLowerCase().includes(q)
+      c.preferences.toLowerCase().includes(q) ||
+      (c.notes || '').toLowerCase().includes(q)
     );
   });
 
@@ -120,7 +136,7 @@ export function CustomersView() {
         <div className="min-w-0">
           <h1 className="text-lg sm:text-2xl font-semibold text-zinc-950 tracking-tight">Clientes</h1>
           <p className="text-xs sm:text-sm text-zinc-500">
-            Carteira completa com histórico de compras, saldo em aberto, frequência e gosto de cada cliente.
+            Carteira completa com histórico de compras, saldo em aberto, frequência e endereço de cada cliente.
           </p>
         </div>
 
@@ -143,7 +159,7 @@ export function CustomersView() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar nome, peça ou preferência..."
+              placeholder="Buscar nome, peça ou endereço..."
               className="w-full sm:w-64 pl-9 pr-3 py-2 text-xs bg-white border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-950"
             />
           </div>
@@ -247,7 +263,7 @@ export function CustomersView() {
                     <th className="py-3 px-4 text-right">A Receber</th>
                     <th className="py-3 px-4">Última Compra</th>
                     <th className="py-3 px-4">Tipos de Peça</th>
-                    <th className="py-3 px-6">Gosto / Observações</th>
+                    <th className="py-3 px-6">Endereço</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 text-sm">
@@ -335,7 +351,25 @@ export function CustomersView() {
               onSubmit={handleSaveCustomerProfile}
               className="p-4 rounded-xl bg-zinc-50 border border-zinc-200 space-y-3"
             >
+              {profileError && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                  {profileError}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-zinc-600">
+                    Nome do Cliente *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    placeholder="Nome completo"
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-zinc-200 rounded-lg"
+                  />
+                </div>
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-zinc-600">WhatsApp</label>
                   <input
@@ -346,37 +380,39 @@ export function CustomersView() {
                     className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-zinc-200 rounded-lg"
                   />
                 </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                 <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-zinc-600">
-                    Gosto / Estilo Preferido
-                  </label>
+                  <label className="block text-[11px] font-medium text-zinc-600">Endereço</label>
                   <input
                     type="text"
                     value={editPreferences}
                     onChange={(e) => setEditPreferences(e.target.value)}
-                    placeholder="Ex: Prata delicada, riviera..."
+                    placeholder="Rua, número, bairro, cidade..."
                     className="w-full px-3 py-1.5 text-xs bg-white border border-zinc-200 rounded-lg"
                   />
                 </div>
-              </div>
-              <div className="flex flex-col sm:flex-row gap-2 items-end">
-                <div className="flex-1 w-full space-y-1">
-                  <label className="block text-[11px] font-medium text-zinc-600">Observações</label>
-                  <input
-                    type="text"
-                    value={editNotes}
-                    onChange={(e) => setEditNotes(e.target.value)}
-                    className="w-full px-3 py-1.5 text-xs bg-white border border-zinc-200 rounded-lg"
-                  />
+                <div className="flex gap-2 items-end">
+                  <div className="flex-1 space-y-1">
+                    <label className="block text-[11px] font-medium text-zinc-600">
+                      Observações
+                    </label>
+                    <input
+                      type="text"
+                      value={editNotes}
+                      onChange={(e) => setEditNotes(e.target.value)}
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-zinc-200 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingProfile}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer shrink-0"
+                  >
+                    <Save className="h-3.5 w-3.5 text-amber-400" />
+                    {savingProfile ? 'Salvando...' : 'Salvar Ficha'}
+                  </button>
                 </div>
-                <button
-                  type="submit"
-                  disabled={savingProfile}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer shrink-0"
-                >
-                  <Save className="h-3.5 w-3.5 text-amber-400" />
-                  {savingProfile ? 'Salvando...' : 'Salvar Ficha'}
-                </button>
               </div>
             </form>
 
@@ -393,38 +429,58 @@ export function CustomersView() {
                 </p>
               ) : (
                 <div className="space-y-2.5">
-                  {customerOrders.map((o) => (
-                    <div
-                      key={o.id}
-                      className="p-3.5 rounded-lg border border-zinc-200 space-y-1.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-semibold text-zinc-950">
-                          {formatDateBR(o.saleDate || o.createdAt)} · #{o.orderCode}
-                        </span>
-                        <span className="font-medium text-zinc-700">
-                          {ORDER_STATUS_LABELS[o.status] || o.status} ·{' '}
-                          {PAYMENT_STATUS_LABELS[o.paymentStatus] || o.paymentStatus}
-                        </span>
+                  {customerOrders.map((o) => {
+                    const isPaid = o.paymentStatus === 'pago' && o.status !== 'cancelado';
+                    return (
+                      <div
+                        key={o.id}
+                        className={
+                          isPaid
+                            ? 'p-3.5 rounded-lg border border-emerald-300 bg-emerald-50/70 space-y-1.5 text-xs'
+                            : 'p-3.5 rounded-lg border border-zinc-200 space-y-1.5 text-xs'
+                        }
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-semibold text-zinc-950">
+                            {formatDateBR(o.saleDate || o.createdAt)} · #{o.orderCode}
+                          </span>
+                          <span
+                            className={
+                              isPaid
+                                ? 'px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold'
+                                : o.status === 'cancelado'
+                                  ? 'font-medium text-red-700'
+                                  : 'font-medium text-zinc-700'
+                            }
+                          >
+                            {ORDER_STATUS_LABELS[o.status] || o.status} ·{' '}
+                            {PAYMENT_STATUS_LABELS[o.paymentStatus] || o.paymentStatus}
+                          </span>
+                        </div>
+                        <p className="text-zinc-700 font-medium">
+                          {o.itemsSummary ||
+                            o.items.map((it) => `${it.quantity}x ${it.productName}`).join(', ')}
+                        </p>
+                        <div className="flex items-center justify-between pt-1.5 border-t border-zinc-100 text-zinc-500">
+                          <span className="font-mono">
+                            {o.paymentMethod} {o.warrantyCodes ? `· Garantia: ${o.warrantyCodes}` : ''}
+                          </span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              isPaid ? 'text-emerald-700' : 'text-zinc-950'
+                            }`}
+                          >
+                            {formatBRL(o.totalAmount)}
+                            {o.remainingAmount > 0 && (
+                              <span className="text-amber-700 ml-1">
+                                (Resta {formatBRL(o.remainingAmount)})
+                              </span>
+                            )}
+                          </span>
+                        </div>
                       </div>
-                      <p className="text-zinc-700 font-medium">
-                        {o.itemsSummary || o.items.map((it) => `${it.quantity}x ${it.productName}`).join(', ')}
-                      </p>
-                      <div className="flex items-center justify-between pt-1.5 border-t border-zinc-100 text-zinc-500">
-                        <span className="font-mono">
-                          {o.paymentMethod} {o.warrantyCodes ? `· Garantia: ${o.warrantyCodes}` : ''}
-                        </span>
-                        <span className="font-mono font-semibold text-zinc-950">
-                          {formatBRL(o.totalAmount)}
-                          {o.remainingAmount > 0 && (
-                            <span className="text-amber-700 ml-1">
-                              (Resta {formatBRL(o.remainingAmount)})
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

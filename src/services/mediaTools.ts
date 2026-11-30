@@ -1,12 +1,20 @@
 import { getSupabaseClient, isSupabaseConfigured } from './supabase.ts';
 
 export function validateImageFile(file: File): { valid: boolean; error?: string } {
-  const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!validTypes.includes(file.type)) {
-    return { valid: false, error: 'Formato inválido. Utilize JPEG, PNG ou WebP.' };
+  const validTypes = [
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+  ];
+  const hasImageExt = /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || '');
+  if (!validTypes.includes(file.type) && !(file.type === '' && hasImageExt)) {
+    return { valid: false, error: 'Formato inválido. Utilize JPEG, PNG, WebP ou foto do celular.' };
   }
-  if (file.size > 15 * 1024 * 1024) {
-    return { valid: false, error: 'Imagem muito grande (máx 15 MB).' };
+  if (file.size > 20 * 1024 * 1024) {
+    return { valid: false, error: 'Imagem muito grande (máx 20 MB).' };
   }
   return { valid: true };
 }
@@ -51,7 +59,10 @@ export async function optimizeImageFile(
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/webp', quality);
+        let dataUrl = canvas.toDataURL('image/webp', quality);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
         resolve({ dataUrl, width, height });
       };
       img.onerror = () => reject(new Error('Falha ao decodificar imagem.'));

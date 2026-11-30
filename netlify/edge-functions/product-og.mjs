@@ -106,7 +106,7 @@ export default async function handler(request, context) {
 
   try {
     const apiRes = await fetch(
-      `${supabaseUrl}/rest/v1/products?select=id,name,category_name,price,description,product_images(image_url,is_cover,display_order)&limit=200`,
+      `${supabaseUrl}/rest/v1/products?select=id,name,category_name,price,description,product_images(image_url,is_cover,display_order)&limit=1000`,
       {
         headers: {
           apikey: supabaseKey,

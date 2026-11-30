@@ -8,7 +8,7 @@ export async function fetchStoreSettingsFromSupabase(): Promise<Partial<StoreSet
   try {
     let { data, error } = await client
       .from('store_settings')
-      .select('*')
+      .select('id, whatsapp_number, store_name, updated_at')
       .eq('id', 'main_settings')
       .maybeSingle();
 
@@ -17,7 +17,10 @@ export async function fetchStoreSettingsFromSupabase(): Promise<Partial<StoreSet
     }
 
     if (!data) {
-      const allRes = await client.from('store_settings').select('*').limit(1);
+      const allRes = await client
+        .from('store_settings')
+        .select('id, whatsapp_number, store_name, updated_at')
+        .limit(1);
       if (allRes.data && allRes.data.length > 0) {
         data = allRes.data[0];
       }
@@ -28,7 +31,6 @@ export async function fetchStoreSettingsFromSupabase(): Promise<Partial<StoreSet
     return {
       whatsappNumber: data.whatsapp_number || '5581989947016',
       updatedAt: data.updated_at,
-      updatedBy: data.updated_by,
     };
   } catch (err) {
     console.warn('[Supabase] Falha ao carregar configurações:', err);
@@ -81,7 +83,6 @@ export async function syncCategoriesToSupabase(categories: string[]): Promise<vo
         .replace(/^-+|-+$/g, '');
       await client.from('categories').upsert(
         {
-          id: `cat-${slug || i}`,
           slug: slug || `cat-${i}`,
           name,
           display_order: i + 1,

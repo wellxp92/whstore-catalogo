@@ -5,6 +5,7 @@ import {
   authenticateWithDeviceBiometric,
   getOrCreateDeviceDescriptor,
 } from '../lib/deviceIdentity.ts';
+import { resolveApiUrl } from '../lib/apiUrl.ts';
 import { trackClientEvent } from '../lib/observability.ts';
 import type { AdminStatusResponse, AdminUserRecord } from '../types/wh.ts';
 
@@ -14,13 +15,14 @@ interface AuthContextValue {
   deviceSlot: number | null;
   deviceId: string;
   adminStatus: AdminStatusResponse | null;
+  backendAvailable: boolean | null;
   loading: boolean;
   authError: string | null;
   loginWithPassword: (password: string) => Promise<void>;
   bootstrapPassword: (password: string) => Promise<void>;
   loginWithBiometric: () => Promise<void>;
   loginWithGoogle: () => Promise<void>;
-  refreshAdminStatus: () => Promise<void>;
+  refreshAdminStatus: () => Promise<boolean>;
   logout: () => Promise<void>;
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
 }
@@ -32,6 +34,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [dbUser, setDbUser] = useState<AdminUserRecord | null>(null);
   const [deviceSlot, setDeviceSlot] = useState<number | null>(null);
   const [adminStatus, setAdminStatus] = useState<AdminStatusResponse | null>(null);
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -48,42 +51,70 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const refreshAdminStatus = useCallback(async () => {
+  const refreshAdminStatus = useCallback(async (): Promise<boolean> => {
     try {
-      const res = await fetch('/api/auth/admin-status', {
+      const res = await fetch(resolveApiUrl('/api/auth/admin-status'), {
         headers: {
           'X-Device-Id': deviceDesc.current.deviceId,
         },
       });
-      if (res.ok) {
-        const data = (await res.json()) as AdminStatusResponse;
-        setAdminStatus(data);
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        setAdminStatus(null);
+        setBackendAvailable(false);
+        return false;
       }
+      const data = (await res.json()) as AdminStatusResponse;
+      setAdminStatus(data);
+      setBackendAvailable(true);
+      setAuthError(null);
+      return true;
     } catch {
-      // Ignore network hiccup
+      setAdminStatus(null);
+      setBackendAvailable(false);
+      return false;
     }
   }, []);
+
+  const parseAuthJsonResponse = async (res: Response) => {
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      setBackendAvailable(false);
+      throw new Error(
+        'Servidor administrativo (/api) indisponível neste endereço estático. Acesse pelo link do servidor Node.js completo ou configure VITE_API_BASE_URL.'
+      );
+    }
+    setBackendAvailable(true);
+    return res.json().catch(() => ({}));
+  };
 
   const syncUserProfile = useCallback(
     async (user: User) => {
       try {
         const token = await user.getIdToken();
-        const res = await fetch('/api/admin/me', {
+        const res = await fetch(resolveApiUrl('/api/admin/me'), {
           headers: {
             Authorization: `Bearer ${token}`,
             ...getDeviceHeaders(),
           },
         });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          setBackendAvailable(false);
+          throw new Error(
+            'Servidor administrativo (/api) indisponível neste endereço estático.'
+          );
+        }
+        setBackendAvailable(true);
+        const body = await res.json().catch(() => ({}));
         if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
           if (res.status === 403) {
             await signOut(auth).catch(() => {});
           }
           throw new Error(body.error || 'Falha ao validar acesso administrativo.');
         }
-        const data = await res.json();
-        setDbUser(data.user);
-        setDeviceSlot(data.deviceSlot ?? null);
+        setDbUser(body.user);
+        setDeviceSlot(body.deviceSlot ?? null);
         setAuthError(null);
       } catch (err) {
         setDbUser(null);
@@ -112,7 +143,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithPassword = async (password: string) => {
     setAuthError(null);
     const d = deviceDesc.current;
-    const res = await fetch('/api/auth/login-password', {
+    const res = await fetch(resolveApiUrl('/api/auth/login-password'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -125,11 +156,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         platform: d.platform,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await parseAuthJsonResponse(res);
     if (!res.ok) {
       const msg = data.error || 'Não foi possível validar a senha.';
       setAuthError(msg);
       throw new Error(msg);
+    }
+    if (!data.token || !data.user) {
+      throw new Error('Resposta inválida do servidor ao autenticar.');
     }
     memorySessionTokenRef.current = data.token;
     setDbUser(data.user);
@@ -141,7 +175,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const bootstrapPassword = async (password: string) => {
     setAuthError(null);
     const d = deviceDesc.current;
-    const res = await fetch('/api/auth/bootstrap-password', {
+    const res = await fetch(resolveApiUrl('/api/auth/bootstrap-password'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -154,11 +188,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         platform: d.platform,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await parseAuthJsonResponse(res);
     if (!res.ok) {
       const msg = data.error || 'Erro ao configurar senha inicial.';
       setAuthError(msg);
       throw new Error(msg);
+    }
+    if (!data.token || !data.user) {
+      throw new Error('Resposta inválida do servidor ao configurar senha.');
     }
     memorySessionTokenRef.current = data.token;
     setDbUser(data.user);
@@ -171,12 +208,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     const d = deviceDesc.current;
     try {
-      const chRes = await fetch('/api/auth/webauthn/challenge', {
+      const chRes = await fetch(resolveApiUrl('/api/auth/webauthn/challenge'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deviceId: d.deviceId }),
       });
-      const chData = await chRes.json().catch(() => ({}));
+      const chData = await parseAuthJsonResponse(chRes);
       if (!chRes.ok || !chData.challenge || !chData.credentialId) {
         throw new Error(chData.error || 'Biometria não configurada neste aparelho.');
       }
@@ -186,7 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         chData.credentialId
       );
 
-      const verRes = await fetch('/api/auth/webauthn/verify', {
+      const verRes = await fetch(resolveApiUrl('/api/auth/webauthn/verify'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -195,9 +232,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           clientDataJSON: assertion.clientDataJSON,
         }),
       });
-      const verData = await verRes.json().catch(() => ({}));
+      const verData = await parseAuthJsonResponse(verRes);
       if (!verRes.ok) {
         throw new Error(verData.error || 'Autenticação biométrica recusada.');
+      }
+      if (!verData.token || !verData.user) {
+        throw new Error('Resposta inválida do servidor na biometria.');
       }
       memorySessionTokenRef.current = verData.token;
       setDbUser(verData.user);
@@ -220,8 +260,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await refreshAdminStatus();
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Não foi possível entrar com Google.';
-      setAuthError(message);
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'O navegador do celular bloqueou a janela do Google. Permita pop-ups ou entre usando a Senha de Acesso do Lojista.'
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        setAuthError('Login com Google cancelado antes da conclusão.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          'Este domínio ainda não está autorizado no login Google do Firebase. Entre usando a Senha de Acesso do Lojista ou Biometria.'
+        );
+      } else {
+        const message =
+          err instanceof Error ? err.message : 'Não foi possível entrar com Google.';
+        setAuthError(message);
+      }
     }
   };
 
@@ -259,7 +313,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers.set('Content-Type', 'application/json');
       }
 
-      const response = await fetch(url, { ...options, headers });
+      const response = await fetch(resolveApiUrl(url), { ...options, headers });
       const durationMs = Number((performance.now() - started).toFixed(1));
       trackClientEvent({
         type: 'api_timing',
@@ -298,6 +352,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         deviceSlot,
         deviceId: deviceDesc.current.deviceId,
         adminStatus,
+        backendAvailable,
         loading,
         authError,
         loginWithPassword,

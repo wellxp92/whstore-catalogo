@@ -4,7 +4,6 @@ import {
   Boxes,
   DollarSign,
   ExternalLink,
-  Gem,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -39,9 +38,6 @@ const OrdersView = lazy(() =>
 const StockView = lazy(() =>
   import('./StockView.tsx').then((m) => ({ default: m.StockView }))
 );
-const ProductsView = lazy(() =>
-  import('./ProductsView.tsx').then((m) => ({ default: m.ProductsView }))
-);
 const CatalogAdminView = lazy(() =>
   import('./CatalogAdminView.tsx').then((m) => ({ default: m.CatalogAdminView }))
 );
@@ -62,7 +58,6 @@ type AdminTab =
   | 'dashboard'
   | 'orders'
   | 'stock'
-  | 'products'
   | 'catalog'
   | 'customers'
   | 'financial'
@@ -163,8 +158,7 @@ export function AdminLayout({ onBackToCatalog }: AdminLayoutProps) {
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'orders', label: 'Vendas & Pedidos', icon: ShoppingBag },
-    { id: 'stock', label: 'Estoque', icon: Boxes },
-    { id: 'products', label: 'Produtos & Custos', icon: Gem },
+    { id: 'stock', label: 'Estoque & Produtos', icon: Boxes },
     { id: 'catalog', label: 'Vitrine (Catálogo)', icon: Sparkles },
     { id: 'customers', label: 'Clientes', icon: Users },
     {
@@ -385,7 +379,6 @@ export function AdminLayout({ onBackToCatalog }: AdminLayoutProps) {
                   )}
                   {activeTab === 'orders' && <OrdersView initialStatusFilter={ordersFilter} />}
                   {activeTab === 'stock' && <StockView />}
-                  {activeTab === 'products' && <ProductsView />}
                   {activeTab === 'catalog' && <CatalogAdminView />}
                   {activeTab === 'customers' && <CustomersView />}
                   {activeTab === 'financial' && canAccessFinance && <FinancialView />}

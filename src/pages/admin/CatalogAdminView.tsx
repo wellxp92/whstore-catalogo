@@ -947,7 +947,7 @@ export function CatalogAdminView() {
                         Upload
                         <input
                           type="file"
-                          accept="image/png,image/jpeg,image/webp"
+                          accept="image/*"
                           onChange={(e) => handleImageUpload(e, slot.key)}
                           className="hidden"
                         />
@@ -1021,12 +1021,12 @@ export function CatalogAdminView() {
                   </div>
                 </div>
                 <textarea
-                  rows={3}
+                  rows={6}
                   value={productForm.description}
                   onChange={(e) =>
                     setProductForm({ ...productForm, description: e.target.value })
                   }
-                  className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
+                  className="w-full min-h-[145px] px-3 py-2.5 text-sm leading-relaxed border border-zinc-200 rounded-lg resize-y"
                 />
               </div>
 
@@ -1283,7 +1283,7 @@ export function CatalogAdminView() {
                 Upload Imagem
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  accept="image/*"
                   onChange={(e) => handleImageUpload(e, 'banner')}
                   className="hidden"
                 />

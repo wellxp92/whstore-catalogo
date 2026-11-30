@@ -1,11 +1,18 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Calendar, Plus, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Calendar, Check, Landmark, Pencil, Plus, Store, Trash2, X } from 'lucide-react';
 import {
   ModalTransition,
   TableSkeleton,
   TopProgressBar,
 } from '../../components/admin/MotionPrimitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
+import {
+  INVESTMENT_PAYMENT_METHODS,
+  getDefaultCreditFirstBillMonth,
+  getInvestmentDisplayPeriod,
+  isInvestmentCreditMethod,
+  resolveInvestmentInstallments,
+} from '../../lib/pricing.ts';
 import type { FinancialEntryRecord, InvestmentRecord } from '../../types/wh.ts';
 import { formatBRL, formatDateBR } from '../../utils/format.ts';
 
@@ -16,11 +23,20 @@ interface FinancialSummary {
   grossProfit: number;
   netProfit: number;
   accountsReceivable: number;
+  bankBalance: number;
+}
+
+interface SupplierTotalSummary {
+  supplier: string;
+  count: number;
+  totalAmount: number;
+  lastDate: string;
 }
 
 interface InvestmentsResponse {
   totalInvested: number;
   count: number;
+  supplierTotals?: SupplierTotalSummary[];
   monthlyInstallments: Array<{ month?: string; monthLabel: string; label?: string; amount: number }>;
   investments: InvestmentRecord[];
 }
@@ -36,16 +52,23 @@ export function FinancialView() {
     grossProfit: 0,
     netProfit: 0,
     accountsReceivable: 0,
+    bankBalance: 0,
   });
   const [entries, setEntries] = useState<FinancialEntryRecord[]>([]);
   const [investmentsData, setInvestmentsData] = useState<InvestmentsResponse>({
     totalInvested: 0,
     count: 0,
+    supplierTotals: [],
     monthlyInstallments: [],
     investments: [],
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Bank Balance ("Valor em Conta" Pix) inline edit
+  const [editingBalance, setEditingBalance] = useState(false);
+  const [balanceInput, setBalanceInput] = useState('0');
+  const [savingBalance, setSavingBalance] = useState(false);
 
   // New Entry Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -62,9 +85,26 @@ export function FinancialView() {
   const [invSupplier, setInvSupplier] = useState('');
   const [invDesc, setInvDesc] = useState('');
   const [invAmount, setInvAmount] = useState('');
-  const [invPaymentInfo, setInvPaymentInfo] = useState('Pix');
+  const [invPaymentInfo, setInvPaymentInfo] = useState<string>('Pix');
   const [invInstallmentsCount, setInvInstallmentsCount] = useState('1');
+  const [invStartMonth, setInvStartMonth] = useState(() =>
+    getDefaultCreditFirstBillMonth(new Date().toISOString().slice(0, 10))
+  );
+  const [invStartMonthTouched, setInvStartMonthTouched] = useState(false);
   const [entryToDelete, setEntryToDelete] = useState<FinancialEntryRecord | null>(null);
+
+  const isInvCredit = isInvestmentCreditMethod(invPaymentInfo);
+  const invCreditPreview = useMemo(() => {
+    if (!isInvCredit) return null;
+    const numericVal = Number(String(invAmount || '').replace(',', '.'));
+    return resolveInvestmentInstallments({
+      investmentDate: invDate,
+      totalAmount: Number.isFinite(numericVal) && numericVal > 0 ? numericVal : 0,
+      paymentMethod: invPaymentInfo,
+      installmentsCount: Number(invInstallmentsCount || 1),
+      startMonth: invStartMonth,
+    });
+  }, [isInvCredit, invAmount, invDate, invPaymentInfo, invInstallmentsCount, invStartMonth]);
 
   const loadFinancial = useCallback(async () => {
     setLoading(true);
@@ -76,7 +116,11 @@ export function FinancialView() {
         ),
         apiFetch<InvestmentsResponse>('/api/admin/investments'),
       ]);
-      setSummary(finData.summary);
+      setSummary({
+        ...finData.summary,
+        bankBalance: finData.summary.bankBalance ?? 0,
+      });
+      setBalanceInput(String(finData.summary.bankBalance ?? 0));
       setEntries(finData.entries);
       setInvestmentsData(invData);
     } catch (err) {
@@ -89,6 +133,55 @@ export function FinancialView() {
   useEffect(() => {
     loadFinancial();
   }, [loadFinancial]);
+
+  const supplierTotals = useMemo<SupplierTotalSummary[]>(() => {
+    if (investmentsData.supplierTotals && investmentsData.supplierTotals.length > 0) {
+      return investmentsData.supplierTotals;
+    }
+    const map = new Map<string, SupplierTotalSummary>();
+    for (const inv of investmentsData.investments) {
+      const label = (inv.supplier || 'Sem fornecedor').trim();
+      const key = label.toLowerCase();
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          supplier: label,
+          count: 1,
+          totalAmount: inv.totalAmount,
+          lastDate: inv.investmentDate,
+        });
+      } else {
+        prev.count += 1;
+        prev.totalAmount = Number((prev.totalAmount + inv.totalAmount).toFixed(2));
+        if (inv.investmentDate > prev.lastDate) prev.lastDate = inv.investmentDate;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.totalAmount - a.totalAmount);
+  }, [investmentsData]);
+
+  const handleSaveBankBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numericVal = Number(balanceInput.replace(',', '.'));
+    if (!Number.isFinite(numericVal)) {
+      setError('Informe um valor válido para o saldo em conta.');
+      return;
+    }
+    setSavingBalance(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ bankBalance: number }>('/api/admin/financial/bank-balance', {
+        method: 'PATCH',
+        body: JSON.stringify({ bankBalance: numericVal }),
+      });
+      setSummary((prev) => ({ ...prev, bankBalance: res.bankBalance }));
+      setBalanceInput(String(res.bankBalance));
+      setEditingBalance(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar valor em conta.');
+    } finally {
+      setSavingBalance(false);
+    }
+  };
 
   const handleCreateEntry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,22 +211,29 @@ export function FinancialView() {
   const handleCreateInvestment = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setError(null);
     try {
+      const creditSelected = isInvestmentCreditMethod(invPaymentInfo);
       await apiFetch('/api/admin/investments', {
         method: 'POST',
         body: JSON.stringify({
           investmentDate: invDate,
           supplier: invSupplier,
           description: invDesc,
-          totalAmount: Number(invAmount),
+          totalAmount: Number(String(invAmount).replace(',', '.')),
           paymentInfo: invPaymentInfo,
-          installmentsCount: Number(invInstallmentsCount || 1),
+          installmentsCount: creditSelected ? Number(invInstallmentsCount || 1) : 1,
+          startMonth: creditSelected ? invStartMonth : undefined,
         }),
       });
       setInvModalOpen(false);
       setInvSupplier('');
       setInvDesc('');
       setInvAmount('');
+      setInvPaymentInfo('Pix');
+      setInvInstallmentsCount('1');
+      setInvStartMonth(getDefaultCreditFirstBillMonth(invDate));
+      setInvStartMonthTouched(false);
       await loadFinancial();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao registrar investimento.');
@@ -180,36 +280,38 @@ export function FinancialView() {
 
   return (
     <div className="space-y-4 sm:space-y-6">
-      <TopProgressBar active={loading || saving} />
+      <TopProgressBar active={loading || saving || savingBalance} />
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
         <div>
           <h1 className="text-lg sm:text-2xl font-semibold text-zinc-950 tracking-tight">
             Financeiro &amp; Investimentos
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500">
-            Fluxo de caixa, custos das peças, contas a receber e controle de compras em fornecedores.
+            Fluxo de caixa, saldo da conta Pix, recebíveis e histórico completo de compras por fornecedor.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-zinc-200/70 rounded-lg">
-            {[
-              { id: 'all', label: 'Tudo' },
-              { id: '90d', label: '90 dias' },
-              { id: '30d', label: '30 dias' },
-            ].map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setPeriod(p.id)}
-                className={`px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
-                  period === p.id ? 'bg-white text-zinc-950 shadow-xs' : 'text-zinc-600'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+          {subTab === 'cashflow' && (
+            <div className="flex items-center gap-1 p-1 bg-zinc-200/70 rounded-lg">
+              {[
+                { id: 'all', label: 'Tudo' },
+                { id: '90d', label: '90 dias' },
+                { id: '30d', label: '30 dias' },
+              ].map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setPeriod(p.id)}
+                  className={`px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                    period === p.id ? 'bg-white text-zinc-950 shadow-xs' : 'text-zinc-600'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           <button
             type="button"
@@ -250,189 +352,157 @@ export function FinancialView() {
         </div>
       )}
 
-      {/* Financial KPI Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
-        <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
-          <p className="text-[11px] sm:text-xs text-zinc-500">Receitas Recebidas</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-emerald-700 mt-0.5 sm:mt-1 truncate">
-            {formatBRL(summary.revenues)}
-          </p>
-        </div>
-        <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
-          <p className="text-[11px] sm:text-xs text-zinc-500">Custos (CMV)</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
-            {formatBRL(summary.productCosts)}
-          </p>
-        </div>
-        <div className="bg-zinc-950 border border-zinc-900 rounded-xl p-3 sm:p-5 text-white">
-          <p className="text-[11px] sm:text-xs text-amber-400">Lucro Líquido Apurado</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums mt-0.5 sm:mt-1 truncate">
-            {formatBRL(summary.netProfit)}
-          </p>
-        </div>
-        <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
-          <p className="text-[11px] sm:text-xs text-zinc-500">Contas a Receber</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-amber-700 mt-0.5 sm:mt-1 truncate">
-            {formatBRL(summary.accountsReceivable)}
-          </p>
-        </div>
-        <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
-          <p className="text-[11px] sm:text-xs text-zinc-500">Despesas Operacionais</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-red-700 mt-0.5 sm:mt-1 truncate">
-            {formatBRL(summary.expenses)}
-          </p>
-        </div>
-        <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
-          <p className="text-[11px] sm:text-xs text-zinc-500">Total Investido</p>
-          <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
-            {formatBRL(investmentsData.totalInvested)}
-          </p>
-        </div>
-      </div>
-
       {subTab === 'cashflow' ? (
-        <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-zinc-200">
-            <h2 className="text-sm sm:text-base font-semibold text-zinc-950">
-              Extrato de Movimentações ({entries.length})
-            </h2>
-          </div>
+        <div className="space-y-4 sm:space-y-6">
+          {/* Cashflow KPI Grid (sem Total Investido, com Valor em Conta editável) */}
+          <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Receitas Recebidas</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-emerald-700 mt-0.5 sm:mt-1 truncate">
+                {formatBRL(summary.revenues)}
+              </p>
+            </div>
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Custos (CMV)</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
+                {formatBRL(summary.productCosts)}
+              </p>
+            </div>
+            <div className="bg-zinc-950 border border-zinc-900 rounded-xl p-3 sm:p-5 text-white">
+              <p className="text-[11px] sm:text-xs text-amber-400">Lucro Líquido Apurado</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums mt-0.5 sm:mt-1 truncate">
+                {formatBRL(summary.netProfit)}
+              </p>
+            </div>
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Contas a Receber</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-amber-700 mt-0.5 sm:mt-1 truncate">
+                {formatBRL(summary.accountsReceivable)}
+              </p>
+            </div>
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Despesas Operacionais</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-red-700 mt-0.5 sm:mt-1 truncate">
+                {formatBRL(summary.expenses)}
+              </p>
+            </div>
 
-          {loading ? (
-            <TableSkeleton rows={6} />
-          ) : (
-            <>
-              {/* Mobile Cashflow Cards */}
-              <div className="md:hidden divide-y divide-zinc-100">
-                {entries.length === 0 ? (
-                  <p className="py-10 text-center text-xs text-zinc-500">
-                    Nenhum lançamento financeiro no período selecionado.
-                  </p>
-                ) : (
-                  entries.slice(0, 120).map((entry) => (
-                    <div key={`mob-fin-${entry.id}`} className="p-3.5 space-y-1.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-zinc-950 leading-tight">
-                            {entry.description}
-                          </p>
-                          <p className="text-[11px] text-zinc-500 mt-0.5">
-                            {entry.category} ·{' '}
-                            <span className="font-mono">
-                              {entry.dueDate ? formatDateBR(entry.dueDate) : formatDateBR(entry.createdAt)}
-                            </span>
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-xs font-mono font-semibold tabular-nums text-zinc-950">
-                            {entry.type === 'despesa' ? '-' : ''}
-                            {formatBRL(entry.amount)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setEntryToDelete(entry)}
-                            className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
-                            title="Excluir lançamento"
-                            aria-label={`Excluir ${entry.description}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between text-[11px]">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`font-medium ${
-                              entry.type === 'receita'
-                                ? 'text-emerald-700'
-                                : entry.type === 'despesa'
-                                  ? 'text-red-700'
-                                  : 'text-amber-700'
-                            }`}
-                          >
-                            {entry.type === 'receita'
-                              ? 'Receita'
-                              : entry.type === 'despesa'
-                                ? 'Despesa'
-                                : 'A Receber'}
-                          </span>
-                          <span className="text-zinc-300">·</span>
-                          <span
-                            className={
-                              entry.status === 'liquidado'
-                                ? 'text-emerald-700'
-                                : entry.status === 'cancelado'
-                                  ? 'text-zinc-400'
-                                  : 'text-amber-700'
-                            }
-                          >
-                            {entry.status === 'liquidado'
-                              ? 'Liquidado'
-                              : entry.status === 'cancelado'
-                                ? 'Cancelado'
-                                : 'Pendente'}
-                          </span>
-                        </div>
-                        {entry.status === 'pendente' && !entry.orderId && (
-                          <div className="flex items-center gap-3">
-                            <button
-                              type="button"
-                              onClick={() => handleSettle(entry.id, 'liquidado')}
-                              className="font-semibold text-zinc-900 underline cursor-pointer"
-                            >
-                              Liquidar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSettle(entry.id, 'cancelado')}
-                              className="text-red-600 underline cursor-pointer"
-                            >
-                              Cancelar
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))
+            {/* Valor em Conta (Pix) */}
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] sm:text-xs text-zinc-500 flex items-center gap-1.5">
+                  <Landmark className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                  Valor em Conta (Pix)
+                </p>
+                {!editingBalance && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBalanceInput(String(summary.bankBalance ?? 0));
+                      setEditingBalance(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-700 hover:text-zinc-950 underline cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    Atualizar
+                  </button>
                 )}
               </div>
 
-              {/* Desktop Table */}
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
-                      <th className="py-3 px-6">Data / Venc.</th>
-                      <th className="py-3 px-4">Tipo</th>
-                      <th className="py-3 px-4">Categoria</th>
-                      <th className="py-3 px-4">Descrição</th>
-                      <th className="py-3 px-4">Situação</th>
-                      <th className="py-3 px-4 text-right">Valor</th>
-                      <th className="py-3 px-6 text-right">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-100 text-sm">
-                    {entries.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-10 text-center text-xs text-zinc-500">
-                          Nenhum lançamento financeiro no período selecionado.
-                        </td>
-                      </tr>
-                    ) : (
-                      entries.slice(0, 120).map((entry) => (
-                        <tr key={entry.id} className="hover:bg-zinc-50">
-                          <td className="py-3 px-6 font-mono text-xs text-zinc-500 tabular-nums">
-                            {entry.dueDate ? formatDateBR(entry.dueDate) : formatDateBR(entry.createdAt)}
-                          </td>
-                          <td className="py-3 px-4 text-xs font-medium">
+              {!editingBalance ? (
+                <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 truncate">
+                  {formatBRL(summary.bankBalance)}
+                </p>
+              ) : (
+                <form onSubmit={handleSaveBankBalance} className="flex items-center gap-1.5 pt-0.5">
+                  <input
+                    type="number"
+                    step="0.01"
+                    autoFocus
+                    value={balanceInput}
+                    onChange={(e) => setBalanceInput(e.target.value)}
+                    className="w-full min-w-0 px-2.5 py-1.5 text-sm font-mono border border-zinc-300 rounded-lg bg-white"
+                    placeholder="0.00"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingBalance}
+                    title="Salvar saldo"
+                    className="p-2 rounded-lg bg-zinc-950 text-white hover:bg-zinc-800 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <Check className="h-3.5 w-3.5 text-amber-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingBalance(false)}
+                    title="Cancelar"
+                    className="p-2 rounded-lg border border-zinc-200 text-zinc-500 hover:text-zinc-950 cursor-pointer shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-zinc-200">
+              <h2 className="text-sm sm:text-base font-semibold text-zinc-950">
+                Extrato de Movimentações ({entries.length})
+              </h2>
+            </div>
+
+            {loading ? (
+              <TableSkeleton rows={6} />
+            ) : (
+              <>
+                {/* Mobile Cashflow Cards */}
+                <div className="md:hidden divide-y divide-zinc-100">
+                  {entries.length === 0 ? (
+                    <p className="py-10 text-center text-xs text-zinc-500">
+                      Nenhum lançamento financeiro no período selecionado.
+                    </p>
+                  ) : (
+                    entries.slice(0, 120).map((entry) => (
+                      <div key={`mob-fin-${entry.id}`} className="p-3.5 space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-zinc-950 leading-tight">
+                              {entry.description}
+                            </p>
+                            <p className="text-[11px] text-zinc-500 mt-0.5">
+                              {entry.category} ·{' '}
+                              <span className="font-mono">
+                                {entry.dueDate ? formatDateBR(entry.dueDate) : formatDateBR(entry.createdAt)}
+                              </span>
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-xs font-mono font-semibold tabular-nums text-zinc-950">
+                              {entry.type === 'despesa' ? '-' : ''}
+                              {formatBRL(entry.amount)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEntryToDelete(entry)}
+                              className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
+                              title="Excluir lançamento"
+                              aria-label={`Excluir ${entry.description}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px]">
+                          <div className="flex items-center gap-2">
                             <span
-                              className={
+                              className={`font-medium ${
                                 entry.type === 'receita'
                                   ? 'text-emerald-700'
                                   : entry.type === 'despesa'
                                     ? 'text-red-700'
                                     : 'text-amber-700'
-                              }
+                              }`}
                             >
                               {entry.type === 'receita'
                                 ? 'Receita'
@@ -440,10 +510,7 @@ export function FinancialView() {
                                   ? 'Despesa'
                                   : 'A Receber'}
                             </span>
-                          </td>
-                          <td className="py-3 px-4 text-xs text-zinc-600">{entry.category}</td>
-                          <td className="py-3 px-4 text-zinc-950 font-medium">{entry.description}</td>
-                          <td className="py-3 px-4 text-xs">
+                            <span className="text-zinc-300">·</span>
                             <span
                               className={
                                 entry.status === 'liquidado'
@@ -459,53 +526,209 @@ export function FinancialView() {
                                   ? 'Cancelado'
                                   : 'Pendente'}
                             </span>
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-zinc-950">
-                            {entry.type === 'despesa' ? '-' : ''}
-                            {formatBRL(entry.amount)}
-                          </td>
-                          <td className="py-3 px-6 text-right text-xs">
-                            <div className="inline-flex items-center justify-end gap-3">
-                              {entry.status === 'pendente' && !entry.orderId && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSettle(entry.id, 'liquidado')}
-                                  className="font-semibold text-zinc-900 hover:underline cursor-pointer"
-                                >
-                                  Liquidar
-                                </button>
-                              )}
-                              {entry.status === 'pendente' && !entry.orderId && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSettle(entry.id, 'cancelado')}
-                                  className="text-red-600 hover:underline cursor-pointer"
-                                >
-                                  Cancelar
-                                </button>
-                              )}
+                          </div>
+                          {entry.status === 'pendente' && !entry.orderId && (
+                            <div className="flex items-center gap-3">
                               <button
                                 type="button"
-                                onClick={() => setEntryToDelete(entry)}
-                                className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
-                                title="Excluir lançamento"
-                                aria-label={`Excluir ${entry.description}`}
+                                onClick={() => handleSettle(entry.id, 'liquidado')}
+                                className="font-semibold text-zinc-900 underline cursor-pointer"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                Liquidar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSettle(entry.id, 'cancelado')}
+                                className="text-red-600 underline cursor-pointer"
+                              >
+                                Cancelar
                               </button>
                             </div>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Desktop Table */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
+                        <th className="py-3 px-6">Data / Venc.</th>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Categoria</th>
+                        <th className="py-3 px-4">Descrição</th>
+                        <th className="py-3 px-4">Situação</th>
+                        <th className="py-3 px-4 text-right">Valor</th>
+                        <th className="py-3 px-6 text-right">Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100 text-sm">
+                      {entries.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-10 text-center text-xs text-zinc-500">
+                            Nenhum lançamento financeiro no período selecionado.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
+                      ) : (
+                        entries.slice(0, 120).map((entry) => (
+                          <tr key={entry.id} className="hover:bg-zinc-50">
+                            <td className="py-3 px-6 font-mono text-xs text-zinc-500 tabular-nums">
+                              {entry.dueDate ? formatDateBR(entry.dueDate) : formatDateBR(entry.createdAt)}
+                            </td>
+                            <td className="py-3 px-4 text-xs font-medium">
+                              <span
+                                className={
+                                  entry.type === 'receita'
+                                    ? 'text-emerald-700'
+                                    : entry.type === 'despesa'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
+                                }
+                              >
+                                {entry.type === 'receita'
+                                  ? 'Receita'
+                                  : entry.type === 'despesa'
+                                    ? 'Despesa'
+                                    : 'A Receber'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-zinc-600">{entry.category}</td>
+                            <td className="py-3 px-4 text-zinc-950 font-medium">{entry.description}</td>
+                            <td className="py-3 px-4 text-xs">
+                              <span
+                                className={
+                                  entry.status === 'liquidado'
+                                    ? 'text-emerald-700'
+                                    : entry.status === 'cancelado'
+                                      ? 'text-zinc-400'
+                                      : 'text-amber-700'
+                                }
+                              >
+                                {entry.status === 'liquidado'
+                                  ? 'Liquidado'
+                                  : entry.status === 'cancelado'
+                                    ? 'Cancelado'
+                                    : 'Pendente'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-zinc-950">
+                              {entry.type === 'despesa' ? '-' : ''}
+                              {formatBRL(entry.amount)}
+                            </td>
+                            <td className="py-3 px-6 text-right text-xs">
+                              <div className="inline-flex items-center justify-end gap-3">
+                                {entry.status === 'pendente' && !entry.orderId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSettle(entry.id, 'liquidado')}
+                                    className="font-semibold text-zinc-900 hover:underline cursor-pointer"
+                                  >
+                                    Liquidar
+                                  </button>
+                                )}
+                                {entry.status === 'pendente' && !entry.orderId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSettle(entry.id, 'cancelado')}
+                                    className="text-red-600 hover:underline cursor-pointer"
+                                  >
+                                    Cancelar
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setEntryToDelete(entry)}
+                                  className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
+                                  title="Excluir lançamento"
+                                  aria-label={`Excluir ${entry.description}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       ) : (
         <div className="space-y-4 sm:space-y-6">
+          {/* Investments KPI Cards ONLY (sem Receitas Recebidas, Custos CMV, Contas a Receber, Despesas Operacionais e Lucro Líquido) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4">
+            <div className="bg-zinc-950 border border-zinc-900 rounded-xl p-3.5 sm:p-5 text-white">
+              <p className="text-[11px] sm:text-xs text-amber-400">Total Investido</p>
+              <p className="text-lg sm:text-2xl font-semibold font-mono tabular-nums mt-0.5 sm:mt-1 truncate">
+                {formatBRL(investmentsData.totalInvested)}
+              </p>
+            </div>
+            <div className="bg-white border border-zinc-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Compras / Registros</p>
+              <p className="text-lg sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
+                {investmentsData.count} compra(s)
+              </p>
+            </div>
+            <div className="bg-white border border-zinc-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Fornecedores Cadastrados</p>
+              <p className="text-lg sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
+                {supplierTotals.length} fornecedor(es)
+              </p>
+            </div>
+          </div>
+
+          {/* Total Gasto por Fornecedor / Compra */}
+          <div className="bg-white border border-zinc-200 rounded-xl p-3.5 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs sm:text-sm font-semibold text-zinc-950 flex items-center gap-1.5">
+                <Store className="h-4 w-4 text-amber-600 shrink-0" />
+                Total Gasto por Fornecedor
+              </h2>
+              <span className="text-[11px] font-mono text-zinc-500">
+                {supplierTotals.length} fornecedor(es)
+              </span>
+            </div>
+
+            {supplierTotals.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-2">
+                Nenhum investimento registrado até o momento.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+                {supplierTotals.map((sup) => {
+                  const sharePct =
+                    investmentsData.totalInvested > 0
+                      ? ((sup.totalAmount / investmentsData.totalInvested) * 100).toFixed(1)
+                      : '0.0';
+                  return (
+                    <div
+                      key={sup.supplier}
+                      className="p-3 rounded-lg bg-zinc-50 border border-zinc-200 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-zinc-950 truncate">
+                          {sup.supplier}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 font-mono">
+                          {sup.count} compra{sup.count > 1 ? 's' : ''} · {sharePct}% do total
+                        </p>
+                      </div>
+                      <span className="text-xs sm:text-sm font-mono font-semibold text-zinc-950 tabular-nums shrink-0">
+                        {formatBRL(sup.totalAmount)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Parcelas Futuras Cartão */}
           <div className="bg-white border border-zinc-200 rounded-xl p-3.5 sm:p-5 space-y-3">
             <h2 className="text-xs sm:text-sm font-semibold text-zinc-950 flex items-center gap-1.5">
@@ -534,7 +757,7 @@ export function FinancialView() {
           <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
             <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-zinc-200 flex items-center justify-between gap-2">
               <h2 className="text-sm sm:text-base font-semibold text-zinc-950 truncate">
-                Investimentos &amp; Fornecedores ({investmentsData.count})
+                Histórico de Compras &amp; Fornecedores ({investmentsData.count})
               </h2>
               <span className="text-[11px] sm:text-xs font-mono font-semibold text-zinc-950 whitespace-nowrap shrink-0">
                 Total: {formatBRL(investmentsData.totalInvested)}
@@ -543,38 +766,42 @@ export function FinancialView() {
 
             {/* Mobile Investments Cards */}
             <div className="md:hidden divide-y divide-zinc-100">
-              {investmentsData.investments.map((inv) => (
-                <div key={`mob-inv-${inv.id}`} className="p-3.5 space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-zinc-950">{inv.supplier}</p>
-                      <p className="text-[11px] text-zinc-600 leading-snug">{inv.description}</p>
+              {investmentsData.investments.map((inv) => {
+                const period = getInvestmentDisplayPeriod(inv);
+                return (
+                  <div key={`mob-inv-${inv.id}`} className="p-3.5 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-zinc-950">{inv.supplier}</p>
+                        <p className="text-[11px] text-zinc-600 leading-snug">{inv.description}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs font-mono font-semibold text-zinc-950 tabular-nums">
+                          {formatBRL(inv.totalAmount)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteInvestment(inv.id)}
+                          className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
+                          title="Excluir"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-xs font-mono font-semibold text-zinc-950 tabular-nums">
-                        {formatBRL(inv.totalAmount)}
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-zinc-500">
+                      <span>{formatDateBR(inv.investmentDate)}</span>
+                      <span>
+                        {inv.paymentInfo || 'À vista'}
+                        {period ? ` · ${period}` : ''}
+                        {inv.installmentsCount > 1
+                          ? ` (${formatBRL(inv.installmentAmount)}/mês)`
+                          : ''}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteInvestment(inv.id)}
-                        className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
-                        title="Excluir"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500">
-                    <span>{formatDateBR(inv.investmentDate)}</span>
-                    <span>
-                      {inv.paymentInfo} ·{' '}
-                      {inv.installmentsCount > 1
-                        ? `${inv.installmentsCount}x (${formatBRL(inv.installmentAmount)})`
-                        : 'À vista'}
-                    </span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="hidden md:block overflow-x-auto">
@@ -586,44 +813,45 @@ export function FinancialView() {
                     <th className="py-3 px-4">Descrição</th>
                     <th className="py-3 px-4">Pagamento / Parcelas</th>
                     <th className="py-3 px-4 text-right">Parcela</th>
-                    <th className="py-3 px-4 text-right">Total</th>
+                    <th className="py-3 px-4 text-right">Total da Compra</th>
                     <th className="py-3 px-6 text-right">Ação</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 text-sm">
-                  {investmentsData.investments.map((inv) => (
-                    <tr key={inv.id} className="hover:bg-zinc-50">
-                      <td className="py-3 px-6 font-mono text-xs text-zinc-500 tabular-nums">
-                        {formatDateBR(inv.investmentDate)}
-                      </td>
-                      <td className="py-3 px-4 font-medium text-zinc-950">{inv.supplier}</td>
-                      <td className="py-3 px-4 text-xs text-zinc-700">{inv.description}</td>
-                      <td className="py-3 px-4 text-xs text-zinc-600">
-                        <p>{inv.paymentInfo}</p>
-                        {inv.installmentsPeriod && (
-                          <p className="text-[11px] font-mono text-zinc-400">
-                            {inv.installmentsCount}x · {inv.installmentsPeriod}
+                  {investmentsData.investments.map((inv) => {
+                    const period = getInvestmentDisplayPeriod(inv);
+                    return (
+                      <tr key={inv.id} className="hover:bg-zinc-50">
+                        <td className="py-3 px-6 font-mono text-xs text-zinc-500 tabular-nums">
+                          {formatDateBR(inv.investmentDate)}
+                        </td>
+                        <td className="py-3 px-4 font-medium text-zinc-950">{inv.supplier}</td>
+                        <td className="py-3 px-4 text-xs text-zinc-700">{inv.description}</td>
+                        <td className="py-3 px-4 text-xs text-zinc-600">
+                          <p className="font-medium text-zinc-700">
+                            {inv.paymentInfo || 'À vista'}
+                            {period ? ` · ${period}` : ''}
                           </p>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-zinc-600 tabular-nums">
-                        {inv.installmentsCount > 1 ? formatBRL(inv.installmentAmount) : 'À vista'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono font-semibold text-zinc-950 tabular-nums">
-                        {formatBRL(inv.totalAmount)}
-                      </td>
-                      <td className="py-3 px-6 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteInvestment(inv.id)}
-                          className="p-1.5 text-zinc-400 hover:text-red-600 cursor-pointer"
-                          title="Excluir"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono text-xs text-zinc-600 tabular-nums">
+                          {inv.installmentsCount > 1 ? formatBRL(inv.installmentAmount) : 'À vista'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-zinc-950 tabular-nums">
+                          {formatBRL(inv.totalAmount)}
+                        </td>
+                        <td className="py-3 px-6 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteInvestment(inv.id)}
+                            className="p-1.5 text-zinc-400 hover:text-red-600 cursor-pointer"
+                            title="Excluir"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -641,91 +869,91 @@ export function FinancialView() {
           onSubmit={handleCreateEntry}
           className="bg-white rounded-xl w-full border border-zinc-200 p-4 sm:p-6 space-y-4"
         >
-            <div className="flex items-center justify-between border-b border-zinc-200 pb-3">
-              <h2 className="text-base font-semibold text-zinc-950">Novo Lançamento</h2>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="p-1 text-zinc-400 hover:text-zinc-950 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+          <div className="flex items-center justify-between border-b border-zinc-200 pb-3">
+            <h2 className="text-base font-semibold text-zinc-950">Novo Lançamento</h2>
+            <button
+              type="button"
+              onClick={() => setModalOpen(false)}
+              className="p-1 text-zinc-400 hover:text-zinc-950 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Tipo</label>
-                <select
-                  value={type}
-                  onChange={(e) => setType(e.target.value as 'despesa' | 'receita' | 'a_receber')}
-                  className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
-                >
-                  <option value="despesa">Despesa</option>
-                  <option value="receita">Receita Avulsa</option>
-                  <option value="a_receber">Conta a Receber</option>
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Categoria</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
-                >
-                  <option value="Embalagens">Embalagens</option>
-                  <option value="Compra de Estoque">Compra de Estoque</option>
-                  <option value="Marketing">Marketing</option>
-                  <option value="Frete">Frete</option>
-                  <option value="Taxas">Taxas</option>
-                  <option value="Outros">Outros</option>
-                </select>
-              </div>
-            </div>
-
+          <div className="grid grid-cols-2 gap-4">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-zinc-700">Descrição *</label>
+              <label className="block text-xs font-medium text-zinc-700">Tipo</label>
+              <select
+                value={type}
+                onChange={(e) => setType(e.target.value as 'despesa' | 'receita' | 'a_receber')}
+                className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
+              >
+                <option value="despesa">Despesa</option>
+                <option value="receita">Receita Avulsa</option>
+                <option value="a_receber">Conta a Receber</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Categoria</label>
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
+              >
+                <option value="Embalagens">Embalagens</option>
+                <option value="Compra de Estoque">Compra de Estoque</option>
+                <option value="Marketing">Marketing</option>
+                <option value="Frete">Frete</option>
+                <option value="Taxas">Taxas</option>
+                <option value="Outros">Outros</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-zinc-700">Descrição *</label>
+            <input
+              type="text"
+              required
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Ex: Caixas personalizadas veludo"
+              className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Valor (R$) *</label>
               <input
-                type="text"
+                type="number"
+                step="0.01"
+                min="0.01"
                 required
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Ex: Caixas personalizadas veludo"
-                className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
               />
             </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Valor (R$) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  required
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Data</label>
-                <input
-                  type="date"
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-                />
-              </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Data</label>
+              <input
+                type="date"
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
+              />
             </div>
+          </div>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
-            >
-              {saving ? 'Salvando...' : 'Registrar Lançamento'}
-            </button>
-          </form>
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
+          >
+            {saving ? 'Salvando...' : 'Registrar Lançamento'}
+          </button>
+        </form>
       </ModalTransition>
 
       {/* New Investment Modal */}
@@ -738,96 +966,158 @@ export function FinancialView() {
           onSubmit={handleCreateInvestment}
           className="bg-white rounded-xl w-full border border-zinc-200 p-4 sm:p-6 space-y-4"
         >
-            <div className="flex items-center justify-between border-b border-zinc-200 pb-3">
-              <h2 className="text-base font-semibold text-zinc-950">Novo Investimento / Compra</h2>
-              <button
-                type="button"
-                onClick={() => setInvModalOpen(false)}
-                className="p-1 text-zinc-400 hover:text-zinc-950 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+          <div className="flex items-center justify-between border-b border-zinc-200 pb-3">
+            <h2 className="text-base font-semibold text-zinc-950">Novo Investimento / Compra</h2>
+            <button
+              type="button"
+              onClick={() => setInvModalOpen(false)}
+              className="p-1 text-zinc-400 hover:text-zinc-950 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-            <div className="grid grid-cols-2 gap-3 sm:gap-4">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Data *</label>
-                <input
-                  type="date"
-                  required
-                  value={invDate}
-                  onChange={(e) => setInvDate(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Fornecedor *</label>
-                <input
-                  type="text"
-                  required
-                  value={invSupplier}
-                  onChange={(e) => setInvSupplier(e.target.value)}
-                  placeholder="Ex: Nagai Joias"
-                  className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
-                />
-              </div>
-            </div>
-
+          <div className="grid grid-cols-2 gap-3 sm:gap-4">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-zinc-700">Descrição *</label>
+              <label className="block text-xs font-medium text-zinc-700">Data *</label>
+              <input
+                type="date"
+                required
+                value={invDate}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  setInvDate(nextDate);
+                  if (!invStartMonthTouched) {
+                    setInvStartMonth(getDefaultCreditFirstBillMonth(nextDate));
+                  }
+                }}
+                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Fornecedor *</label>
               <input
                 type="text"
                 required
-                value={invDesc}
-                onChange={(e) => setInvDesc(e.target.value)}
-                placeholder="Ex: Reposição colares prata 925"
+                value={invSupplier}
+                onChange={(e) => setInvSupplier(e.target.value)}
+                placeholder="Ex: Nagai Joias"
                 className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
               />
             </div>
+          </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Total (R$) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  required
-                  value={invAmount}
-                  onChange={(e) => setInvAmount(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Parcelas</label>
-                <input
-                  type="number"
-                  min="1"
-                  value={invInstallmentsCount}
-                  onChange={(e) => setInvInstallmentsCount(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-zinc-700">Forma Pag.</label>
-                <input
-                  type="text"
-                  value={invPaymentInfo}
-                  onChange={(e) => setInvPaymentInfo(e.target.value)}
-                  placeholder="Pix / Nubank"
-                  className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
-                />
-              </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-zinc-700">Descrição *</label>
+            <input
+              type="text"
+              required
+              value={invDesc}
+              onChange={(e) => setInvDesc(e.target.value)}
+              placeholder="Ex: Reposição colares prata 925"
+              className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Total (R$) *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                required
+                value={invAmount}
+                onChange={(e) => setInvAmount(e.target.value)}
+                placeholder="0,00"
+                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
+              />
             </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-zinc-700">Forma de Pagamento *</label>
+              <select
+                value={invPaymentInfo}
+                onChange={(e) => {
+                  const method = e.target.value;
+                  setInvPaymentInfo(method);
+                  if (!isInvestmentCreditMethod(method)) {
+                    setInvInstallmentsCount('1');
+                  } else if (!invStartMonthTouched) {
+                    setInvStartMonth(getDefaultCreditFirstBillMonth(invDate));
+                  }
+                }}
+                className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
+              >
+                {INVESTMENT_PAYMENT_METHODS.map((method) => (
+                  <option key={method} value={method}>
+                    {method}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
-            >
-              {saving ? 'Salvando...' : 'Salvar Investimento'}
-            </button>
-          </form>
+          {isInvCredit && (
+            <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200 space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-zinc-700">
+                    Quantas parcelas?
+                  </label>
+                  <select
+                    value={invInstallmentsCount}
+                    onChange={(e) => setInvInstallmentsCount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg bg-white"
+                  >
+                    {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => (
+                      <option key={n} value={String(n)}>
+                        {n}x {n === 1 ? '(à vista no crédito)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-zinc-700">
+                    1ª Fatura (Mês)
+                  </label>
+                  <input
+                    type="month"
+                    value={invStartMonth}
+                    onChange={(e) => {
+                      setInvStartMonth(e.target.value);
+                      setInvStartMonthTouched(true);
+                    }}
+                    className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg bg-white"
+                  />
+                </div>
+              </div>
+
+              {invCreditPreview && (
+                <div className="text-xs space-y-0.5 pt-1 border-t border-zinc-200/80">
+                  <p className="font-semibold text-zinc-950">
+                    {invCreditPreview.paymentInfo}
+                    {invCreditPreview.installmentsPeriod
+                      ? ` · ${invCreditPreview.installmentsPeriod}`
+                      : ''}
+                  </p>
+                  <p className="text-[11px] font-mono text-zinc-500">
+                    {invCreditPreview.installmentsCount > 1
+                      ? `${invCreditPreview.installmentsCount}x de ${formatBRL(invCreditPreview.installmentAmount)}/mês na previsão`
+                      : `Fatura única de ${formatBRL(invCreditPreview.installmentAmount)} em ${invCreditPreview.installmentsPeriod}`}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
+          >
+            {saving ? 'Salvando...' : 'Salvar Investimento'}
+          </button>
+        </form>
       </ModalTransition>
 
       {/* Delete Financial Entry Confirmation Modal */}

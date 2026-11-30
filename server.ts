@@ -20,19 +20,30 @@ import {
   users,
 } from './src/db/schema.ts';
 import {
-  PDF_MONTHLY_INSTALLMENTS,
   syncCatalogAndPdfProducts,
 } from './src/db/importRealData.ts';
 import { ensureInitialCatalogSeed } from './src/db/seed.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   MAX_AUTHORIZED_DEVICES,
   ensureDeviceSlotAuthorized,
   getStoreSecurityConfig,
   requireAuth,
   requireRole,
 } from './src/middleware/auth.ts';
-import { calculateSuggestedPrice } from './src/lib/pricing.ts';
+import {
+  buildMonthlyInvestmentForecast,
+  calculateCardFee,
+  calculateSuggestedPrice,
+  formatCreditCardMethod,
+  getInvestmentDisplayPeriod,
+  isCreditCardPaymentMethod,
+  normalizeCardFeePercent,
+  normalizeCardInstallments,
+  parseCardFeePercent,
+  parseCardInstallments,
+  resolveInvestmentInstallments,
+} from './src/lib/pricing.ts';
 import {
   checkAuthRateLimit,
   hashPassword,
@@ -55,6 +66,49 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
+
+// CORS allowlist when the static storefront (Netlify / Cloudflare) calls the Node.js backend via VITE_API_BASE_URL
+const DEFAULT_ALLOWED_STOREFRONT_ORIGINS = [
+  'https://whstore.netlify.app',
+  'https://whstore.pages.dev',
+  'https://whstore.workers.dev',
+];
+
+const configuredCorsOrigins = new Set(
+  [
+    ...DEFAULT_ALLOWED_STOREFRONT_ORIGINS,
+    ...(process.env.CORS_ORIGINS || '').split(','),
+    process.env.APP_URL || '',
+  ]
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+
+function isAllowedStorefrontOrigin(origin: string): boolean {
+  if (configuredCorsOrigins.has('*') || configuredCorsOrigins.has(origin)) {
+    return true;
+  }
+  return /^https:\/\/[a-z0-9-]+--whstore\.netlify\.app$/i.test(origin);
+}
+
+app.use((req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+  if (origin && isAllowedStorefrontOrigin(origin)) {
+    const isWildcard = configuredCorsOrigins.has('*');
+    res.setHeader('Access-Control-Allow-Origin', isWildcard ? '*' : origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Device-Id, X-Device-Name, X-Device-Platform, traceparent, tracestate'
+    );
+  }
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 app.use(observabilityMiddleware);
 
 function toNum(v: unknown): number {
@@ -287,6 +341,12 @@ async function upsertCustomerTx(
     .returning();
   return created;
 }
+
+// ======================= HEALTH & PUBLIC CATALOG ROUTES =======================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'wh-store-api' });
+});
 
 // ======================= PUBLIC CATALOG ROUTES =======================
 
@@ -1087,6 +1147,7 @@ app.get('/api/admin/settings', requireAuth, async (_req, res) => {
             id: s.id,
             whatsappNumber: s.whatsappNumber,
             storeName: s.storeName,
+            bankBalance: toNum(s.bankBalance),
             updatedAt: s.updatedAt,
           }
         : null,
@@ -1099,18 +1160,23 @@ app.get('/api/admin/settings', requireAuth, async (_req, res) => {
 
 app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']), async (req, res) => {
   try {
-    const { whatsappNumber, storeName } = req.body as {
+    const { whatsappNumber, storeName, bankBalance } = req.body as {
       whatsappNumber?: string;
       storeName?: string;
+      bankBalance?: number;
     };
     const rows = await db.select().from(storeSettings).limit(1);
     const existing = rows[0];
+    const hasBankBalance = bankBalance !== undefined && Number.isFinite(Number(bankBalance));
+    const safeBankBalance = hasBankBalance ? Number(bankBalance).toFixed(2) : undefined;
+
     if (!existing) {
       const [created] = await db
         .insert(storeSettings)
         .values({
           whatsappNumber: normalizePhone(whatsappNumber || '5581989947016'),
           storeName: (storeName || 'WH Store').trim(),
+          bankBalance: safeBankBalance ?? '0.00',
         })
         .returning();
       return res.json({
@@ -1118,6 +1184,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
           id: created.id,
           whatsappNumber: created.whatsappNumber,
           storeName: created.storeName,
+          bankBalance: toNum(created.bankBalance),
           updatedAt: created.updatedAt,
         },
       });
@@ -1128,6 +1195,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
       .set({
         ...(whatsappNumber ? { whatsappNumber: normalizePhone(whatsappNumber) } : {}),
         ...(storeName ? { storeName: storeName.trim() } : {}),
+        ...(safeBankBalance !== undefined ? { bankBalance: safeBankBalance } : {}),
         updatedAt: new Date(),
       })
       .where(eq(storeSettings.id, existing.id))
@@ -1137,6 +1205,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
         id: updated.id,
         whatsappNumber: updated.whatsappNumber,
         storeName: updated.storeName,
+        bankBalance: toNum(updated.bankBalance),
         updatedAt: updated.updatedAt,
       },
     });
@@ -1441,11 +1510,7 @@ app.get('/api/admin/dashboard', requireAuth, async (req, res) => {
       monthlySales,
       pendingReceivables,
       lowAndOutOfStockProducts: lowAndOutOfStockProducts.slice(0, 15),
-      monthlyInstallments: PDF_MONTHLY_INSTALLMENTS.map((m) => ({
-        month: m.month,
-        monthLabel: m.label,
-        amount: m.amount,
-      })),
+      monthlyInstallments: buildMonthlyInvestmentForecast(allInvestments),
       salesSeries,
       topProducts,
       recentOrders,
@@ -1916,6 +1981,8 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
       discount,
       shippingCost,
       paymentMethod,
+      cardInstallments,
+      cardFeePercent,
       status,
       confirmPaymentNow,
       paidAmountInput,
@@ -1930,6 +1997,8 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
       discount?: number;
       shippingCost?: number;
       paymentMethod?: string;
+      cardInstallments?: number;
+      cardFeePercent?: number | string;
       status?: string;
       confirmPaymentNow?: boolean;
       paidAmountInput?: number;
@@ -1998,14 +2067,36 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         });
       }
 
+      const rawMethod = (paymentMethod || 'Pix').trim();
+      const isCreditCard = isCreditCardPaymentMethod(rawMethod);
+      const installmentsCount = isCreditCard
+        ? normalizeCardInstallments(cardInstallments ?? parseCardInstallments(rawMethod))
+        : 1;
+      const effectiveFeePercent = isCreditCard
+        ? normalizeCardFeePercent(cardFeePercent ?? parseCardFeePercent(rawMethod), installmentsCount)
+        : 0;
+      const resolvedPaymentMethod = isCreditCard
+        ? formatCreditCardMethod(installmentsCount, effectiveFeePercent)
+        : rawMethod;
+
       const disc = Math.max(0, toNum(discount));
       const ship = Math.max(0, toNum(shippingCost));
-      const totalAmount = Math.max(0, subtotal - disc + ship);
+      const totalAmount = Math.max(0, Number((subtotal - disc + ship).toFixed(2)));
       const isPaidFull = Boolean(confirmPaymentNow) || status === 'pago';
-      const paidVal = isPaidFull
+
+      const grossPaid = isPaidFull
         ? totalAmount
         : Math.min(totalAmount, Math.max(0, toNum(paidAmountInput)));
-      const remainingVal = Math.max(0, Number((totalAmount - paidVal).toFixed(2)));
+      const cardBreakdown =
+        isCreditCard && grossPaid > 0
+          ? calculateCardFee(grossPaid, installmentsCount, effectiveFeePercent)
+          : null;
+
+      const paidVal = cardBreakdown ? cardBreakdown.netReceived : grossPaid;
+      const cardFeeAmount = cardBreakdown ? cardBreakdown.feeAmount : 0;
+      const remainingVal = isPaidFull
+        ? 0
+        : Math.max(0, Number((totalAmount - grossPaid).toFixed(2)));
       const initialStatus = isPaidFull ? 'pago' : status || 'confirmado';
       const initialPaymentStatus =
         remainingVal <= 0 ? 'pago' : paidVal > 0 ? 'parcial' : 'pendente';
@@ -2018,7 +2109,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         .map((it) => (it.quantity > 1 ? `${it.quantity}x ${it.productName}` : it.productName))
         .join(', ');
       const autoWarranties = preparedItems.map((i) => i.warrantyCode).filter(Boolean).join(', ');
-      const estProfit = Number(Math.max(0, subtotal - disc - totalCost).toFixed(2));
+      const estProfit = Number(Math.max(0, subtotal - disc - cardFeeAmount - totalCost).toFixed(2));
 
       const [newOrder] = await tx
         .insert(orders)
@@ -2030,7 +2121,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
           source: 'whatsapp_manual',
           status: initialStatus,
           paymentStatus: initialPaymentStatus,
-          paymentMethod: paymentMethod || 'Pix',
+          paymentMethod: resolvedPaymentMethod,
           itemsSummary,
           warrantyCodes: (warrantyCodes || autoWarranties).trim(),
           couponDiscount: (couponDiscount || '').trim(),
@@ -2092,11 +2183,16 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
       }
 
       if (paidVal > 0) {
+        const feeNote = cardBreakdown
+          ? ` · Crédito ${cardBreakdown.installments}x (Taxa ${cardBreakdown.feePercent
+              .toFixed(2)
+              .replace('.', ',')}%: -${formatBRL(cardBreakdown.feeAmount)})`
+          : '';
         await tx.insert(financialEntries).values({
           type: 'receita',
           category: remainingVal <= 0 ? 'Venda Confirmada' : 'Recebimento Parcial',
-          description: `Venda · ${cleanName} (#${orderCode})`,
-          paymentMethod: paymentMethod || 'Pix',
+          description: `Venda · ${cleanName} (#${orderCode})${feeNote}`,
+          paymentMethod: resolvedPaymentMethod,
           amount: paidVal.toFixed(2),
           costAmount: remainingVal <= 0 ? totalCost.toFixed(2) : '0.00',
           status: 'liquidado',
@@ -2111,7 +2207,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
           type: 'a_receber',
           category: paidVal > 0 ? 'Saldo Parcial a Receber' : 'Venda Pendente',
           description: `${cleanName} — ${itemsSummary.slice(0, 90)}`,
-          paymentMethod: paymentMethod || 'Pix',
+          paymentMethod: resolvedPaymentMethod,
           amount: remainingVal.toFixed(2),
           costAmount: totalCost.toFixed(2),
           status: 'pendente',
@@ -2129,7 +2225,9 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         newPaymentStatus: initialPaymentStatus,
         changedByEmail: req.dbUser?.email || 'admin',
         note: isPaidFull
-          ? 'Pedido cadastrado no painel com pagamento confirmado e baixa automática de estoque.'
+          ? cardBreakdown
+            ? `Pedido cadastrado com pagamento no ${resolvedPaymentMethod} (Líquido recebido: ${formatBRL(paidVal)}, taxa ${cardBreakdown.feePercent.toFixed(2).replace('.', ',')}%).`
+            : 'Pedido cadastrado no painel com pagamento confirmado e baixa automática de estoque.'
           : 'Pedido cadastrado no painel aguardando quitação.',
       });
 
@@ -2155,18 +2253,26 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
     const {
       status,
       paymentStatus,
+      items: bodyItems,
       discount,
+      couponDiscount,
       shippingCost,
       paymentMethod,
+      cardInstallments,
+      cardFeePercent,
       registerPaymentAmount,
       notes,
       changeNote,
     } = req.body as {
       status?: string;
       paymentStatus?: string;
+      items?: Array<{ productId: number; quantity: number }>;
       discount?: number;
+      couponDiscount?: string;
       shippingCost?: number;
       paymentMethod?: string;
+      cardInstallments?: number;
+      cardFeePercent?: number | string;
       registerPaymentAmount?: number;
       notes?: string;
       changeNote?: string;
@@ -2176,27 +2282,128 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
       const [existing] = await tx.select().from(orders).where(eq(orders.id, orderId));
       if (!existing) throw new Error('ORDER_NOT_FOUND');
 
-      const items = await tx
+      let items = await tx
         .select()
         .from(orderItems)
         .where(eq(orderItems.orderId, existing.id));
 
-      const subtotal = toNum(existing.subtotal);
+      let subtotal = toNum(existing.subtotal);
+      let totalCost = toNum(existing.totalCost);
+      let nextItemsSummary = existing.itemsSummary;
+      let nextWarrantyCodes = existing.warrantyCodes;
+
+      const nextStatusCandidate = status || existing.status;
+
+      // Allow updating items/quantities when stock has not been deducted yet and order is not cancelled
+      if (
+        Array.isArray(bodyItems) &&
+        bodyItems.length > 0 &&
+        !existing.stockDeducted &&
+        nextStatusCandidate !== 'cancelado'
+      ) {
+        const productIds = bodyItems.map((i) => Number(i.productId));
+        const dbProducts = await tx
+          .select()
+          .from(products)
+          .where(inArray(products.id, productIds));
+        const productMap = new Map(dbProducts.map((p) => [p.id, p]));
+
+        let newSubtotal = 0;
+        let newTotalCost = 0;
+        const prepared: Array<{
+          orderId: number;
+          productId: number;
+          productName: string;
+          category: string;
+          quantity: number;
+          unitPrice: string;
+          unitCost: string;
+          lineTotal: string;
+          warrantyCode: string;
+        }> = [];
+
+        for (const it of bodyItems) {
+          const prod = productMap.get(Number(it.productId));
+          const qty = Math.max(1, Math.floor(Number(it.quantity || 1)));
+          if (!prod) throw new Error('PRODUCT_NOT_FOUND');
+          const unitPrice = toNum(prod.salePrice);
+          const unitCost = toNum(prod.costPrice);
+          const lineTotal = unitPrice * qty;
+          newSubtotal += lineTotal;
+          newTotalCost += unitCost * qty;
+          prepared.push({
+            orderId: existing.id,
+            productId: prod.id,
+            productName: prod.name,
+            category: prod.stockCategory || prod.category,
+            quantity: qty,
+            unitPrice: unitPrice.toFixed(2),
+            unitCost: unitCost.toFixed(2),
+            lineTotal: lineTotal.toFixed(2),
+            warrantyCode: prod.warrantyCode || '',
+          });
+        }
+
+        await tx.delete(orderItems).where(eq(orderItems.orderId, existing.id));
+        items = await tx
+          .insert(orderItems)
+          .values(
+            prepared.map(({ warrantyCode: _wc, ...row }) => row)
+          )
+          .returning();
+
+        subtotal = Number(newSubtotal.toFixed(2));
+        totalCost = Number(newTotalCost.toFixed(2));
+        nextItemsSummary = prepared
+          .map((it) => (it.quantity > 1 ? `${it.quantity}x ${it.productName}` : it.productName))
+          .join(', ');
+        const warranties = prepared.map((it) => it.warrantyCode).filter(Boolean).join(', ');
+        if (warranties) nextWarrantyCodes = warranties;
+      }
+
       const nextDiscount = discount !== undefined ? Math.max(0, toNum(discount)) : toNum(existing.discount);
       const nextShipping =
         shippingCost !== undefined ? Math.max(0, toNum(shippingCost)) : toNum(existing.shippingCost);
-      const nextTotalAmount = Math.max(0, subtotal - nextDiscount + nextShipping);
-      const totalCost = toNum(existing.totalCost);
+      const nextTotalAmount = Math.max(0, Number((subtotal - nextDiscount + nextShipping).toFixed(2)));
+
+      const rawMethod = paymentMethod !== undefined ? paymentMethod.trim() : existing.paymentMethod;
+      const isCreditCard = isCreditCardPaymentMethod(rawMethod);
+      const installmentsCount = isCreditCard
+        ? normalizeCardInstallments(cardInstallments ?? parseCardInstallments(rawMethod))
+        : 1;
+      const effectiveFeePercent = isCreditCard
+        ? normalizeCardFeePercent(cardFeePercent ?? parseCardFeePercent(rawMethod), installmentsCount)
+        : 0;
+      const resolvedPaymentMethod = isCreditCard
+        ? formatCreditCardMethod(installmentsCount, effectiveFeePercent)
+        : rawMethod || 'Pix';
 
       const payDelta = Math.max(0, toNum(registerPaymentAmount));
       let nextPaidAmount = toNum(existing.paidAmount);
       let nextRemainingAmount = Math.max(0, Number((nextTotalAmount - nextPaidAmount).toFixed(2)));
-      let nextStatus = status || existing.status;
+      let nextStatus = nextStatusCandidate;
       let nextPaymentStatus = paymentStatus || existing.paymentStatus;
+      let cardFeeTotal = isCreditCard
+        ? calculateCardFee(nextTotalAmount, installmentsCount, effectiveFeePercent).feeAmount
+        : 0;
+
+      const isReopeningFromCancel = existing.status === 'cancelado' && nextStatus !== 'cancelado';
+      if (isReopeningFromCancel && nextPaymentStatus === 'pendente') {
+        nextPaidAmount = 0;
+        nextRemainingAmount = nextTotalAmount;
+        cardFeeTotal = 0;
+      }
 
       if (payDelta > 0) {
-        nextPaidAmount = Math.min(nextTotalAmount, Number((nextPaidAmount + payDelta).toFixed(2)));
-        nextRemainingAmount = Math.max(0, Number((nextTotalAmount - nextPaidAmount).toFixed(2)));
+        const deltaCard = isCreditCard
+          ? calculateCardFee(payDelta, installmentsCount, effectiveFeePercent)
+          : null;
+        const netDelta = deltaCard ? deltaCard.netReceived : payDelta;
+        const currentRemainingGross = toNum(existing.remainingAmount) > 0
+          ? toNum(existing.remainingAmount)
+          : nextRemainingAmount;
+        nextPaidAmount = Number((nextPaidAmount + netDelta).toFixed(2));
+        nextRemainingAmount = Math.max(0, Number((currentRemainingGross - payDelta).toFixed(2)));
         if (nextRemainingAmount <= 0) {
           nextPaymentStatus = 'pago';
           nextStatus = 'pago';
@@ -2209,7 +2416,18 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
           nextPaymentStatus = 'pago';
         }
         if (nextPaymentStatus === 'pago') {
-          nextPaidAmount = nextTotalAmount;
+          if (isCreditCard) {
+            const fullBreakdown = calculateCardFee(
+              nextTotalAmount,
+              installmentsCount,
+              effectiveFeePercent
+            );
+            nextPaidAmount = fullBreakdown.netReceived;
+            cardFeeTotal = fullBreakdown.feeAmount;
+          } else {
+            nextPaidAmount = nextTotalAmount;
+            cardFeeTotal = 0;
+          }
           nextRemainingAmount = 0;
           if (nextStatus === 'aguardando_confirmacao' || nextStatus === 'confirmado') {
             nextStatus = 'pago';
@@ -2218,13 +2436,18 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
         if (nextStatus === 'cancelado') {
           nextPaymentStatus = 'cancelado';
           nextRemainingAmount = 0;
+          cardFeeTotal = 0;
         }
       }
 
+      const nextEstProfit = Number(
+        Math.max(0, subtotal - nextDiscount - cardFeeTotal - totalCost).toFixed(2)
+      );
+
       let nextStockDeducted = existing.stockDeducted;
       let confirmedAt = existing.confirmedAt;
-      let paidAt = existing.paidAt;
-      let paymentDate = existing.paymentDate;
+      let paidAt = isReopeningFromCancel && nextPaymentStatus === 'pendente' ? null : existing.paidAt;
+      let paymentDate = isReopeningFromCancel && nextPaymentStatus === 'pendente' ? null : existing.paymentDate;
 
       if (nextStatus !== 'aguardando_confirmacao' && nextStatus !== 'cancelado' && !confirmedAt) {
         confirmedAt = new Date();
@@ -2238,12 +2461,21 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
         if (nextPaymentStatus === 'pago' && !paidAt) {
           paidAt = new Date();
         }
+        const deltaCard = isCreditCard
+          ? calculateCardFee(payDelta, installmentsCount, effectiveFeePercent)
+          : null;
+        const netDelta = deltaCard ? deltaCard.netReceived : payDelta;
+        const feeNote = deltaCard
+          ? ` · Crédito ${deltaCard.installments}x (Taxa ${deltaCard.feePercent
+              .toFixed(2)
+              .replace('.', ',')}%: -${formatBRL(deltaCard.feeAmount)})`
+          : '';
         await tx.insert(financialEntries).values({
           type: 'receita',
           category: nextRemainingAmount <= 0 ? 'Quitação de Venda' : 'Recebimento Parcial',
-          description: `Recebimento · ${existing.customerName} (#${existing.orderCode})`,
-          paymentMethod: paymentMethod ?? existing.paymentMethod,
-          amount: payDelta.toFixed(2),
+          description: `Recebimento · ${existing.customerName} (#${existing.orderCode})${feeNote}`,
+          paymentMethod: resolvedPaymentMethod,
+          amount: netDelta.toFixed(2),
           costAmount: nextRemainingAmount <= 0 ? totalCost.toFixed(2) : '0.00',
           status: 'liquidado',
           dueDate: todayIso,
@@ -2278,8 +2510,8 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
           await tx.insert(financialEntries).values({
             type: 'a_receber',
             category: 'Saldo Parcial a Receber',
-            description: `${existing.customerName} — ${existing.itemsSummary.slice(0, 90)}`,
-            paymentMethod: paymentMethod ?? existing.paymentMethod,
+            description: `${existing.customerName} — ${nextItemsSummary.slice(0, 90)}`,
+            paymentMethod: resolvedPaymentMethod,
             amount: nextRemainingAmount.toFixed(2),
             costAmount: '0.00',
             status: 'pendente',
@@ -2336,13 +2568,24 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
             .from(financialEntries)
             .where(eq(financialEntries.orderId, existing.id));
 
+          const fullBreakdown = isCreditCard
+            ? calculateCardFee(nextTotalAmount, installmentsCount, effectiveFeePercent)
+            : null;
+          const feeNote = fullBreakdown
+            ? ` · Crédito ${fullBreakdown.installments}x (Taxa ${fullBreakdown.feePercent
+                .toFixed(2)
+                .replace('.', ',')}%: -${formatBRL(fullBreakdown.feeAmount)})`
+            : '';
+
           if (existingFin.length > 0) {
             await tx
               .update(financialEntries)
               .set({
                 type: 'receita',
                 category: 'Venda Confirmada',
-                amount: nextTotalAmount.toFixed(2),
+                description: `Venda · ${existing.customerName} (#${existing.orderCode})${feeNote}`,
+                paymentMethod: resolvedPaymentMethod,
+                amount: nextPaidAmount.toFixed(2),
                 costAmount: totalCost.toFixed(2),
                 status: 'liquidado',
                 dueDate: paymentDate,
@@ -2352,9 +2595,9 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
             await tx.insert(financialEntries).values({
               type: 'receita',
               category: 'Venda Confirmada',
-              description: `Venda · ${existing.customerName} (#${existing.orderCode})`,
-              paymentMethod: paymentMethod ?? existing.paymentMethod,
-              amount: nextTotalAmount.toFixed(2),
+              description: `Venda · ${existing.customerName} (#${existing.orderCode})${feeNote}`,
+              paymentMethod: resolvedPaymentMethod,
+              amount: nextPaidAmount.toFixed(2),
               costAmount: totalCost.toFixed(2),
               status: 'liquidado',
               dueDate: paymentDate,
@@ -2377,7 +2620,7 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
             type: 'a_receber',
             category: 'Pedido Confirmado',
             description: `${existing.customerName} (#${existing.orderCode})`,
-            paymentMethod: paymentMethod ?? existing.paymentMethod,
+            paymentMethod: resolvedPaymentMethod,
             amount: nextTotalAmount.toFixed(2),
             costAmount: totalCost.toFixed(2),
             status: 'pendente',
@@ -2389,8 +2632,14 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
           await tx
             .update(financialEntries)
             .set({
+              type: 'a_receber',
+              category: 'Pedido Confirmado',
+              description: `${existing.customerName} (#${existing.orderCode})`,
+              paymentMethod: resolvedPaymentMethod,
               amount: nextRemainingAmount.toFixed(2),
+              costAmount: totalCost.toFixed(2),
               status: 'pendente',
+              dueDate: todayIso,
             })
             .where(eq(financialEntries.id, existingFin[0].id));
         }
@@ -2442,12 +2691,18 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
         .set({
           status: nextStatus,
           paymentStatus: nextPaymentStatus,
+          itemsSummary: nextItemsSummary,
+          warrantyCodes: nextWarrantyCodes,
+          subtotal: subtotal.toFixed(2),
+          totalCost: totalCost.toFixed(2),
           discount: nextDiscount.toFixed(2),
+          ...(couponDiscount !== undefined ? { couponDiscount: couponDiscount.trim() } : {}),
           shippingCost: nextShipping.toFixed(2),
           totalAmount: nextTotalAmount.toFixed(2),
           paidAmount: nextPaidAmount.toFixed(2),
           remainingAmount: nextRemainingAmount.toFixed(2),
-          paymentMethod: paymentMethod ?? existing.paymentMethod,
+          estimatedProfit: nextEstProfit.toFixed(2),
+          paymentMethod: resolvedPaymentMethod,
           notes: notes !== undefined ? notes : existing.notes,
           stockDeducted: nextStockDeducted,
           confirmedAt,
@@ -2490,6 +2745,69 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
     }
     console.error('Failed to update order:', error);
     res.status(500).json({ error: 'Erro ao atualizar pedido.' });
+  }
+});
+
+app.delete('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente']), async (req: AuthRequest, res) => {
+  try {
+    const orderId = Number(req.params.id);
+    if (!Number.isInteger(orderId) || orderId <= 0) {
+      return res.status(400).json({ error: 'ID de pedido inválido.' });
+    }
+
+    await db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(orders).where(eq(orders.id, orderId));
+      if (!existing) throw new Error('ORDER_NOT_FOUND');
+
+      if (existing.stockDeducted) {
+        const items = await tx
+          .select()
+          .from(orderItems)
+          .where(eq(orderItems.orderId, existing.id));
+
+        for (const item of items) {
+          const [prod] = await tx
+            .select()
+            .from(products)
+            .where(eq(products.id, item.productId));
+          if (prod) {
+            const restored = prod.stockQty + item.quantity;
+            await tx
+              .update(products)
+              .set({
+                stockQty: restored,
+                soldQty: Math.max(0, prod.soldQty - item.quantity),
+                updatedAt: new Date(),
+              })
+              .where(eq(products.id, prod.id));
+
+            await tx.insert(stockMovements).values({
+              productId: prod.id,
+              productName: prod.name,
+              type: 'estorno',
+              quantity: item.quantity,
+              previousStock: prod.stockQty,
+              newStock: restored,
+              reason: `Estorno automático — Exclusão da venda #${existing.orderCode}`,
+              orderId: null,
+              createdByEmail: req.dbUser?.email || 'admin',
+            });
+          }
+        }
+      }
+
+      await tx.delete(financialEntries).where(eq(financialEntries.orderId, existing.id));
+      await tx.delete(orders).where(eq(orders.id, existing.id));
+    });
+
+    res.json({ ok: true, deletedId: orderId });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg === 'ORDER_NOT_FOUND') {
+      return res.status(404).json({ error: 'Pedido não encontrado.' });
+    }
+    console.error('Failed to delete order:', error);
+    res.status(500).json({ error: 'Erro ao excluir venda.' });
   }
 });
 
@@ -2564,6 +2882,10 @@ app.get('/api/admin/customers', requireAuth, async (_req, res) => {
 app.patch('/api/admin/customers/:id', requireAuth, requireRole(['admin', 'gerente', 'operador']), async (req, res) => {
   try {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'ID de cliente inválido.' });
+    }
+
     const { name, phone, preferences, notes } = req.body as {
       name?: string;
       phone?: string;
@@ -2571,16 +2893,34 @@ app.patch('/api/admin/customers/:id', requireAuth, requireRole(['admin', 'gerent
       notes?: string;
     };
 
-    const [updated] = await db
-      .update(customers)
-      .set({
-        ...(name !== undefined ? { name: name.trim() } : {}),
-        ...(phone !== undefined ? { phone: normalizePhone(phone) } : {}),
-        ...(preferences !== undefined ? { preferences: preferences.trim() } : {}),
-        ...(notes !== undefined ? { notes: notes.trim() } : {}),
-      })
-      .where(eq(customers.id, id))
-      .returning();
+    const trimmedName = name !== undefined ? name.trim() : undefined;
+    if (trimmedName !== undefined && !trimmedName) {
+      return res.status(400).json({ error: 'Informe o nome do cliente.' });
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const [cust] = await tx
+        .update(customers)
+        .set({
+          ...(trimmedName !== undefined ? { name: trimmedName } : {}),
+          ...(phone !== undefined ? { phone: normalizePhone(phone) } : {}),
+          ...(preferences !== undefined ? { preferences: preferences.trim() } : {}),
+          ...(notes !== undefined ? { notes: notes.trim() } : {}),
+        })
+        .where(eq(customers.id, id))
+        .returning();
+
+      if (!cust) return null;
+
+      if (trimmedName !== undefined) {
+        await tx
+          .update(orders)
+          .set({ customerName: trimmedName, updatedAt: new Date() })
+          .where(eq(orders.customerId, id));
+      }
+
+      return cust;
+    });
 
     if (!updated) return res.status(404).json({ error: 'Cliente não encontrado.' });
     res.json({ customer: updated });
@@ -2620,12 +2960,14 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
     const period = (req.query.period as string) || 'all';
     const periodStart = getPeriodStart(period);
 
-    const entries = await db
-      .select()
-      .from(financialEntries)
-      .orderBy(desc(financialEntries.dueDate), desc(financialEntries.id));
-
-    const allOrders = await db.select().from(orders);
+    const [entries, allOrders, settingsRows] = await Promise.all([
+      db
+        .select()
+        .from(financialEntries)
+        .orderBy(desc(financialEntries.dueDate), desc(financialEntries.id)),
+      db.select().from(orders),
+      db.select().from(storeSettings).limit(1),
+    ]);
 
     const entryDate = (e: typeof financialEntries.$inferSelect) =>
       e.dueDate ? new Date(`${e.dueDate}T12:00:00Z`) : e.createdAt;
@@ -2659,6 +3001,7 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
 
     const grossProfit = settledRevenues - productCosts;
     const netProfit = grossProfit - expenses;
+    const bankBalance = toNum(settingsRows[0]?.bankBalance ?? 0);
 
     res.json({
       summary: {
@@ -2668,6 +3011,7 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
         grossProfit,
         netProfit,
         accountsReceivable,
+        bankBalance,
       },
       entries: filteredEntries.map((e) => ({
         ...e,
@@ -2679,6 +3023,36 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
   } catch (error) {
     console.error('Failed to load financial module:', error);
     res.status(500).json({ error: 'Erro ao carregar dados financeiros.' });
+  }
+});
+
+app.patch('/api/admin/financial/bank-balance', requireAuth, requireRole(['admin', 'gerente']), async (req, res) => {
+  try {
+    const raw = Number((req.body as { bankBalance?: number }).bankBalance);
+    if (!Number.isFinite(raw)) {
+      return res.status(400).json({ error: 'Informe um valor numérico válido para a conta.' });
+    }
+
+    const rows = await db.select().from(storeSettings).limit(1);
+    const existing = rows[0];
+    if (!existing) {
+      const [created] = await db
+        .insert(storeSettings)
+        .values({ bankBalance: raw.toFixed(2) })
+        .returning();
+      return res.json({ bankBalance: toNum(created.bankBalance) });
+    }
+
+    const [updated] = await db
+      .update(storeSettings)
+      .set({ bankBalance: raw.toFixed(2), updatedAt: new Date() })
+      .where(eq(storeSettings.id, existing.id))
+      .returning();
+
+    res.json({ bankBalance: toNum(updated.bankBalance) });
+  } catch (error) {
+    console.error('Failed to update bank balance:', error);
+    res.status(500).json({ error: 'Erro ao atualizar valor em conta.' });
   }
 });
 
@@ -2792,18 +3166,46 @@ app.get('/api/admin/investments', requireAuth, requireRole(['admin', 'gerente'])
       .orderBy(desc(investments.investmentDate), desc(investments.id));
 
     const totalInvested = rows.reduce((acc, r) => acc + toNum(r.totalAmount), 0);
+    const supplierMap = new Map<
+      string,
+      { supplier: string; count: number; totalAmount: number; lastDate: string }
+    >();
+
+    for (const r of rows) {
+      const display = (r.supplier || 'Sem fornecedor').trim();
+      const key = display.toLowerCase();
+      const amt = toNum(r.totalAmount);
+      const current = supplierMap.get(key);
+      if (!current) {
+        supplierMap.set(key, {
+          supplier: display,
+          count: 1,
+          totalAmount: amt,
+          lastDate: r.investmentDate,
+        });
+      } else {
+        current.count += 1;
+        current.totalAmount = Number((current.totalAmount + amt).toFixed(2));
+        if (r.investmentDate > current.lastDate) {
+          current.lastDate = r.investmentDate;
+        }
+      }
+    }
+
+    const supplierTotals = Array.from(supplierMap.values()).sort(
+      (a, b) => b.totalAmount - a.totalAmount
+    );
+
     res.json({
       totalInvested,
       count: rows.length,
-      monthlyInstallments: PDF_MONTHLY_INSTALLMENTS.map((m) => ({
-        month: m.month,
-        monthLabel: m.label,
-        amount: m.amount,
-      })),
+      supplierTotals,
+      monthlyInstallments: buildMonthlyInvestmentForecast(rows),
       investments: rows.map((r) => ({
         ...r,
         totalAmount: toNum(r.totalAmount),
         installmentAmount: toNum(r.installmentAmount),
+        installmentsPeriod: getInvestmentDisplayPeriod(r),
         createdAt: r.createdAt.toISOString(),
       })),
     });
@@ -2823,7 +3225,7 @@ app.post('/api/admin/investments', requireAuth, requireRole(['admin', 'gerente']
       paymentInfo,
       installmentsCount,
       installmentAmount,
-      installmentsPeriod,
+      startMonth,
     } = req.body as {
       investmentDate: string;
       supplier: string;
@@ -2832,7 +3234,7 @@ app.post('/api/admin/investments', requireAuth, requireRole(['admin', 'gerente']
       paymentInfo?: string;
       installmentsCount?: number;
       installmentAmount?: number;
-      installmentsPeriod?: string;
+      startMonth?: string;
     };
 
     if (!supplier?.trim() || !description?.trim() || toNum(totalAmount) <= 0) {
@@ -2840,23 +3242,33 @@ app.post('/api/admin/investments', requireAuth, requireRole(['admin', 'gerente']
     }
 
     const totalVal = toNum(totalAmount);
-    const count = Math.max(1, Math.floor(Number(installmentsCount || 1)));
-    const instVal =
-      installmentAmount && toNum(installmentAmount) > 0
-        ? toNum(installmentAmount)
-        : Number((totalVal / count).toFixed(2));
+    const safeDate =
+      typeof investmentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(investmentDate.trim())
+        ? investmentDate.trim()
+        : new Date().toISOString().slice(0, 10);
+
+    const resolved = resolveInvestmentInstallments({
+      investmentDate: safeDate,
+      totalAmount: totalVal,
+      paymentMethod: (paymentInfo || 'Pix').trim(),
+      installmentsCount: Number(installmentsCount || 1),
+      installmentAmount: installmentAmount ? toNum(installmentAmount) : undefined,
+      startMonth,
+    });
 
     const [created] = await db
       .insert(investments)
       .values({
-        investmentDate: investmentDate || new Date().toISOString().slice(0, 10),
+        investmentDate: safeDate,
         supplier: supplier.trim(),
         description: description.trim(),
         totalAmount: totalVal.toFixed(2),
-        paymentInfo: (paymentInfo || 'À vista / Pix').trim(),
-        installmentsCount: count,
-        installmentAmount: instVal.toFixed(2),
-        installmentsPeriod: (installmentsPeriod || '').trim(),
+        paymentInfo: resolved.paymentInfo,
+        installmentsCount: resolved.installmentsCount,
+        installmentAmount: resolved.installmentAmount.toFixed(2),
+        installmentsPeriod: resolved.installmentsPeriod,
+        startMonth: resolved.startMonth,
+        endMonth: resolved.endMonth,
         createdByEmail: req.dbUser?.email || 'admin',
       })
       .returning();
@@ -3033,18 +3445,35 @@ app.get('/api/admin/reports', requireAuth, requireRole(['admin', 'gerente']), as
 // ======================= VITE / STATIC SERVING =======================
 
 async function startServer() {
-  const PORT = 3000;
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start';
+  const PORT = isProdRuntime ? Number(process.env.PORT || 3000) : 3000;
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+  if (!isProdRuntime) {
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: { middlewareMode: true },
+          appType: 'spa',
+        })
+      )
+      .catch((err) => {
+        console.error('Failed to initialize Vite dev middleware:', err);
+        throw err;
+      });
+
+    app.use((req, res, next) => {
+      viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'Rota da API não encontrada.' });
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

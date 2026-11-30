@@ -4,7 +4,24 @@ const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getSessionSecret(): string {
   const envSecret = (process.env.ADMIN_SESSION_SECRET || '').trim();
-  return envSecret.length >= 16 ? envSecret : EPHEMERAL_SESSION_SECRET;
+  if (envSecret.length >= 16) return envSecret;
+
+  const dbEntropy = [
+    process.env.SQL_PASSWORD || '',
+    process.env.SQL_DB_NAME || '',
+    process.env.SQL_HOST || '',
+  ]
+    .filter(Boolean)
+    .join(':');
+
+  if (dbEntropy.length >= 12) {
+    return crypto
+      .createHash('sha256')
+      .update(`wh-store-admin-session-v1:${dbEntropy}`)
+      .digest('hex');
+  }
+
+  return EPHEMERAL_SESSION_SECRET;
 }
 
 export function hashPassword(password: string): string {

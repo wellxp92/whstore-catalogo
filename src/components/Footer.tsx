@@ -1,17 +1,19 @@
 import React from 'react';
-import { Lock, Shield, HeartHandshake, Truck } from 'lucide-react';
+import { Lock, Shield, HeartHandshake, Truck, RefreshCw } from 'lucide-react';
 import { SyncState } from '../types.ts';
 
 interface FooterProps {
   onOpenAdmin: () => void;
   syncState: SyncState;
   whatsappNumber: string;
+  onTriggerSync?: () => void;
 }
 
 export const Footer: React.FC<FooterProps> = ({
   onOpenAdmin,
   syncState,
   whatsappNumber,
+  onTriggerSync,
 }) => {
   const currentYear = new Date().getFullYear();
   const cleanNumber = whatsappNumber.replace(/\D/g, '');
@@ -109,27 +111,55 @@ export const Footer: React.FC<FooterProps> = ({
             </a>
             <span className="text-neutral-700 hidden sm:inline">•</span>
 
-            {/* Sync Pill */}
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-neutral-900 border border-neutral-800 text-[10px]">
+            {/* Sync Button (Substitui o antigo 'Supabase Ativo') */}
+            <button
+              type="button"
+              onClick={onTriggerSync}
+              title={
+                syncState === 'supabase_connected'
+                  ? 'Conectado ao Supabase PostgreSQL — clique para sincronizar'
+                  : syncState === 'supabase_syncing'
+                    ? 'Sincronizando com Supabase...'
+                    : syncState === 'connected'
+                      ? 'Conectado ao Cloud DB — clique para sincronizar'
+                      : syncState === 'syncing'
+                        ? 'Sincronizando...'
+                        : 'Modo Local (Cache Seguro) — clique para tentar sincronizar'
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-800 cursor-pointer transition-colors"
+            >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  syncState === 'supabase_connected' || syncState === 'connected'
-                    ? 'bg-white'
-                    : syncState === 'syncing' || syncState === 'supabase_syncing'
-                      ? 'bg-neutral-500'
-                      : 'bg-neutral-600'
+                  syncState === 'supabase_connected'
+                    ? 'bg-emerald-500'
+                    : syncState === 'connected'
+                      ? 'bg-white'
+                      : syncState === 'supabase_syncing' || syncState === 'syncing'
+                        ? 'bg-neutral-400'
+                        : 'bg-neutral-500'
                 }`}
               />
-              <span className="text-neutral-400">
+              <span className="font-mono">
                 {syncState === 'supabase_connected'
-                  ? 'Supabase Ativo'
-                  : syncState === 'connected'
-                    ? 'Catálogo Ativo'
-                    : syncState === 'syncing' || syncState === 'supabase_syncing'
-                      ? 'Sincronizando'
-                      : 'Modo Local'}
+                  ? 'Supabase'
+                  : syncState === 'supabase_syncing'
+                    ? 'Sync...'
+                    : syncState === 'connected'
+                      ? 'Online'
+                      : syncState === 'syncing'
+                        ? 'Sync...'
+                        : 'Local'}
               </span>
-            </div>
+              {onTriggerSync && (
+                <RefreshCw
+                  className={`w-3 h-3 text-neutral-400 ${
+                    syncState === 'syncing' || syncState === 'supabase_syncing'
+                      ? 'animate-spin'
+                      : ''
+                  }`}
+                />
+              )}
+            </button>
           </div>
 
           {/* Discreet Admin Lock -> Opens new Admin Panel */}

@@ -191,11 +191,18 @@
   background-color: rgba(245, 158, 11, 0.2);
 }
 
-.wh-admin-dark .bg-emerald-50 {
+.wh-admin-dark .bg-emerald-50,
+.wh-admin-dark .bg-emerald-50\/60,
+.wh-admin-dark .bg-emerald-50\/70 {
   background-color: rgba(16, 185, 129, 0.12);
 }
 
-.wh-admin-dark .border-emerald-200 {
+.wh-admin-dark .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.2);
+}
+
+.wh-admin-dark .border-emerald-200,
+.wh-admin-dark .border-emerald-300 {
   border-color: rgba(16, 185, 129, 0.35);
 }
 
@@ -205,6 +212,8 @@
   color: #34d399;
 }
 
+.wh-admin-dark .hover\:bg-emerald-50:hover,
+.wh-admin-dark .hover\:bg-emerald-50\/90:hover,
 .wh-admin-dark .hover\:bg-emerald-100:hover {
   background-color: rgba(16, 185, 129, 0.2);
 }
@@ -253,4 +262,41 @@
 .wh-admin-dark ::-webkit-scrollbar-thumb:hover {
   background: #52525b;
 }
+
+/* Prominent horizontal drag scrollbar for wide admin tables */
+.wh-h-scroll {
+  scrollbar-width: auto;
+  scrollbar-color: #a1a1aa #f4f4f5;
+}
+.wh-h-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.wh-h-scroll::-webkit-scrollbar-track {
+  background: #f4f4f5;
+  border-radius: 9999px;
+}
+.wh-h-scroll::-webkit-scrollbar-thumb {
+  background: #a1a1aa;
+  border-radius: 9999px;
+  border: 2px solid #f4f4f5;
+}
+.wh-h-scroll::-webkit-scrollbar-thumb:hover {
+  background: #52525b;
+}
+
+.wh-admin-dark .wh-h-scroll {
+  scrollbar-color: #52525b #18181b;
+}
+.wh-admin-dark .wh-h-scroll::-webkit-scrollbar-track {
+  background: #18181b;
+}
+.wh-admin-dark .wh-h-scroll::-webkit-scrollbar-thumb {
+  background: #52525b;
+  border-color: #18181b;
+}
+.wh-admin-dark .wh-h-scroll::-webkit-scrollbar-thumb:hover {
+  background: #fbbf24;
+}
+
 

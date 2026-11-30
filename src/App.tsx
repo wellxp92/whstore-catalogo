@@ -387,8 +387,6 @@ function PublicStorefront({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         onOpenCart={() => setIsCartOpen(true)}
         onOpenFavorites={handleOpenFavorites}
         whatsappNumber={settings.whatsappNumber}
-        syncState={syncState}
-        onTriggerSync={handleForceSync}
       />
 
       {/* Main Content */}
@@ -426,6 +424,7 @@ function PublicStorefront({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         onOpenAdmin={onOpenAdmin}
         syncState={syncState}
         whatsappNumber={settings.whatsappNumber}
+        onTriggerSync={handleForceSync}
       />
     </div>
   );

@@ -1,5 +1,5 @@
-import { NextFunction, Request, Response } from 'express';
-import { DecodedIdToken } from 'firebase-admin/auth';
+import type { NextFunction, Request, Response } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { asc, eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
@@ -277,26 +277,24 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
 
     const headerDeviceId =
       typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : '';
-    if (headerDeviceId) {
-      const deviceCheck = await ensureDeviceSlotAuthorized({
-        deviceIdRaw: headerDeviceId,
-        deviceName:
-          typeof req.headers['x-device-name'] === 'string'
-            ? req.headers['x-device-name']
-            : 'Navegador Google',
-        platform:
-          typeof req.headers['x-device-platform'] === 'string'
-            ? req.headers['x-device-platform']
-            : '',
-        authMethod: 'google',
-        email,
-      });
-      if (!deviceCheck.ok) {
-        return res.status(deviceCheck.status).json({ error: deviceCheck.error });
-      }
-      req.deviceId = deviceCheck.device.deviceId;
-      req.deviceSlot = deviceCheck.slotNumber;
+    const deviceCheck = await ensureDeviceSlotAuthorized({
+      deviceIdRaw: headerDeviceId,
+      deviceName:
+        typeof req.headers['x-device-name'] === 'string'
+          ? req.headers['x-device-name']
+          : 'Navegador Google',
+      platform:
+        typeof req.headers['x-device-platform'] === 'string'
+          ? req.headers['x-device-platform']
+          : '',
+      authMethod: 'google',
+      email,
+    });
+    if (!deviceCheck.ok) {
+      return res.status(deviceCheck.status).json({ error: deviceCheck.error });
     }
+    req.deviceId = deviceCheck.device.deviceId;
+    req.deviceSlot = deviceCheck.slotNumber;
 
     req.user = decodedToken;
     const dbUser = await getOrCreateAuthorizedUser(

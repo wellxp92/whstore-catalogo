@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Product } from '../src/types.ts';
-import { calculateSuggestedPrice } from '../src/lib/pricing.ts';
+import {
+  CREDIT_CARD_INSTALLMENT_RATES,
+  buildMonthlyInvestmentForecast,
+  calculateCardFee,
+  calculateSuggestedPrice,
+  formatCreditCardMethod,
+  formatInstallmentsPeriod,
+  getDefaultCreditFirstBillMonth,
+  normalizeCardFeePercent,
+  parseCardFeePercent,
+  parseCardInstallments,
+  resolveInvestmentInstallments,
+} from '../src/lib/pricing.ts';
+import { PDF_INVESTMENTS, PDF_MONTHLY_INSTALLMENTS } from '../src/db/importRealData.ts';
 import {
   checkAuthRateLimit,
   hashPassword,
@@ -18,6 +31,7 @@ import {
   findProductByUrlTarget,
   slugifyProductName,
 } from '../src/utils/productUrl.ts';
+import { sanitizeApiBaseUrl } from '../src/lib/apiUrl.ts';
 
 test('calculateSuggestedPrice applies 35% profit + R$ 10 operational + 5.1% fee accurately', () => {
   const res = calculateSuggestedPrice(100);
@@ -34,6 +48,44 @@ test('calculateSuggestedPrice handles zero and negative costs safely', () => {
   assert.equal(calculateSuggestedPrice(0).suggestedPrice, 0);
   assert.equal(calculateSuggestedPrice(-40).suggestedPrice, 0);
   assert.equal(calculateSuggestedPrice(Number.NaN).suggestedPrice, 0);
+});
+
+test('calculateCardFee applies exact 1x-10x credit card rates and matches R$ 280 in 2x -> R$ 265,69 net', () => {
+  assert.deepEqual(CREDIT_CARD_INSTALLMENT_RATES, {
+    1: 3.11,
+    2: 5.11,
+    3: 5.78,
+    4: 6.47,
+    5: 7.13,
+    6: 7.8,
+    7: 9.01,
+    8: 9.66,
+    9: 10.3,
+    10: 10.95,
+  });
+
+  const dyogo = calculateCardFee(280, 2);
+  assert.equal(dyogo.installments, 2);
+  assert.equal(dyogo.feePercent, 5.11);
+  assert.equal(dyogo.feeAmount, 14.31);
+  assert.equal(dyogo.netReceived, 265.69);
+
+  assert.equal(calculateCardFee(100, 1).netReceived, 96.89);
+  assert.equal(calculateCardFee(100, 10).netReceived, 89.05);
+  assert.equal(parseCardInstallments('Cartão de Crédito (6x)'), 6);
+  assert.equal(parseCardInstallments('Pix'), 1);
+
+  const customElo = calculateCardFee(200, 2, 6.5);
+  assert.equal(customElo.feePercent, 6.5);
+  assert.equal(customElo.feeAmount, 13);
+  assert.equal(customElo.netReceived, 187);
+  assert.equal(formatCreditCardMethod(2, 5.11), 'Cartão de Crédito (2x)');
+  assert.equal(formatCreditCardMethod(2, 6.5), 'Cartão de Crédito (2x · taxa 6,50%)');
+  assert.equal(parseCardInstallments('Cartão de Crédito (2x · taxa 6,50%)'), 2);
+  assert.equal(parseCardFeePercent('Cartão de Crédito (2x · taxa 6,50%)'), 6.5);
+  assert.equal(parseCardFeePercent('Cartão de Crédito (2x)'), null);
+  assert.equal(normalizeCardFeePercent(-5, 3), 5.78);
+  assert.equal(normalizeCardFeePercent('7,25', 3), 7.25);
 });
 
 test('scrypt password hashing & verification matches valid password and rejects wrong ones', () => {
@@ -147,3 +199,100 @@ test('productUrl generates clean professional slugs, handles duplicate names, an
   );
   assert.equal(findProductByUrlTarget(sampleProducts, 'prod-2')?.id, 'prod-2');
 });
+
+test('resolveInvestmentInstallments and formatInstallmentsPeriod compute credit periods and isolate Pix/Debit', () => {
+  assert.equal(getDefaultCreditFirstBillMonth('2026-11-11'), '2026-12');
+  assert.equal(formatInstallmentsPeriod('2026-12', 2), 'Dez/26 a Jan/27');
+  assert.equal(formatInstallmentsPeriod('2026-12', 1), 'Dez/26');
+
+  const credit = resolveInvestmentInstallments({
+    investmentDate: '2026-11-11',
+    totalAmount: 24.32,
+    paymentMethod: 'Cartão de Crédito',
+    installmentsCount: 2,
+  });
+  assert.equal(credit.isCredit, true);
+  assert.equal(credit.paymentInfo, 'Crédito 2x R$ 24,32');
+  assert.equal(credit.installmentAmount, 12.16);
+  assert.equal(credit.startMonth, '2026-12');
+  assert.equal(credit.endMonth, '2027-01');
+  assert.equal(credit.installmentsPeriod, 'Dez/26 a Jan/27');
+
+  const pix = resolveInvestmentInstallments({
+    investmentDate: '2026-11-29',
+    totalAmount: 500,
+    paymentMethod: 'Pix',
+    installmentsCount: 3,
+  });
+  assert.equal(pix.isCredit, false);
+  assert.equal(pix.installmentsCount, 1);
+  assert.equal(pix.paymentInfo, 'Pix');
+  assert.equal(pix.installmentsPeriod, '');
+  assert.equal(pix.startMonth, '');
+
+  const debit = resolveInvestmentInstallments({
+    investmentDate: '2026-11-29',
+    totalAmount: 150,
+    paymentMethod: 'Cartão de Débito',
+    installmentsCount: 2,
+  });
+  assert.equal(debit.isCredit, false);
+  assert.equal(debit.installmentsCount, 1);
+  assert.equal(debit.installmentsPeriod, '');
+});
+
+test('buildMonthlyInvestmentForecast reproduces baseline PDF schedule and updates dynamically with new credit purchases', () => {
+  const baseline = buildMonthlyInvestmentForecast(PDF_INVESTMENTS);
+  assert.deepEqual(
+    baseline.map((m) => ({ month: m.month, label: m.monthLabel, amount: m.amount })),
+    PDF_MONTHLY_INSTALLMENTS
+  );
+
+  // Adding a Pix purchase must NOT change monthly credit installments
+  const withPix = buildMonthlyInvestmentForecast([
+    ...PDF_INVESTMENTS,
+    {
+      investmentDate: '2026-11-29',
+      totalAmount: 800,
+      paymentInfo: 'Pix',
+      installmentsCount: 1,
+      installmentAmount: 800,
+      startMonth: '',
+      endMonth: '',
+      installmentsPeriod: '',
+    },
+  ]);
+  assert.deepEqual(withPix, baseline);
+
+  // Adding a 3x credit purchase starting Fev/27 adds Fev/27, Mar/27, and new month Abr/27
+  const withNewCredit = buildMonthlyInvestmentForecast([
+    ...PDF_INVESTMENTS,
+    {
+      investmentDate: '2027-01-15',
+      totalAmount: 300,
+      paymentInfo: 'Crédito 3x R$ 300,00',
+      installmentsCount: 3,
+      installmentAmount: 100,
+      startMonth: '2027-02',
+      endMonth: '2027-04',
+      installmentsPeriod: 'Fev/27 a Abr/27',
+    },
+  ]);
+  const feb = withNewCredit.find((m) => m.month === '2027-02');
+  const mar = withNewCredit.find((m) => m.month === '2027-03');
+  const apr = withNewCredit.find((m) => m.month === '2027-04');
+  assert.equal(feb?.amount, 159.55);
+  assert.equal(mar?.amount, 159.55);
+  assert.equal(apr?.monthLabel, 'Abr/27');
+  assert.equal(apr?.amount, 100);
+});
+
+test('sanitizeApiBaseUrl accepts valid HTTPS or localhost URLs and rejects unsafe schemes', () => {
+  assert.equal(sanitizeApiBaseUrl('https://whstore-api.run.app/'), 'https://whstore-api.run.app');
+  assert.equal(sanitizeApiBaseUrl('http://localhost:3000/'), 'http://localhost:3000');
+  assert.equal(sanitizeApiBaseUrl('http://insecure.example.com'), '');
+  assert.equal(sanitizeApiBaseUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeApiBaseUrl('https://user:pass@evil.com'), '');
+  assert.equal(sanitizeApiBaseUrl('https://whstore-api.run.app/?token=1'), '');
+});
+

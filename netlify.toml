@@ -1,6 +1,7 @@
 [build]
   command = "npm run build"
   publish = "dist"
+  ignore = "bash -c '[ -n \"$CACHED_COMMIT_REF\" ] && git diff --quiet \"$CACHED_COMMIT_REF\" \"$COMMIT_REF\" -- src/App.tsx src/main.tsx src/index.css src/types.ts src/types/ src/components/ src/pages/ src/context/ src/services/ src/utils/ src/assets/ src/lib/ public/ index.html netlify/ netlify.toml package.json vite.config.ts'"
 
 [build.environment]
   NODE_VERSION = "22"

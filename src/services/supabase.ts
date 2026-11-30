@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { resolveApiUrl } from '../lib/apiUrl.ts';
 
 export const DEFAULT_SUPABASE_URL = 'https://mtgthmajyipmyufvnjag.supabase.co';
 export const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_mfyL4T2qtgt3TQKo2P51yQ_g-s3SfIE';
@@ -47,8 +48,9 @@ export async function initSupabaseGlobalConfig(): Promise<{
   anonKey: string;
 }> {
   try {
-    const resp = await fetch('/api/config/supabase');
-    if (resp.ok) {
+    const resp = await fetch(resolveApiUrl('/api/config/supabase'));
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && contentType.includes('application/json')) {
       const data = await resp.json();
       if (data && data.configured && data.url && data.anonKey) {
         memoryUrl = data.url.trim();

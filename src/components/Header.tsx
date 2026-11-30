@@ -1,6 +1,5 @@
 import React from 'react';
-import { ShoppingBag, MessageCircle, RefreshCw, Heart, Truck } from 'lucide-react';
-import { SyncState } from '../types.ts';
+import { ShoppingBag, MessageCircle, Heart, Truck } from 'lucide-react';
 
 interface HeaderProps {
   cartCount: number;
@@ -8,8 +7,6 @@ interface HeaderProps {
   onOpenCart: () => void;
   onOpenFavorites: () => void;
   whatsappNumber: string;
-  syncState: SyncState;
-  onTriggerSync?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -18,8 +15,6 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenCart,
   onOpenFavorites,
   whatsappNumber,
-  syncState,
-  onTriggerSync,
 }) => {
   const cleanNumber = whatsappNumber.replace(/\D/g, '');
   const message = encodeURIComponent(
@@ -64,56 +59,6 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Actions & Buttons */}
             <div className="flex items-center gap-1.5 sm:gap-3">
-              {/* Sync Status Badge (Desktop & Tablet) */}
-              <button
-                type="button"
-                onClick={onTriggerSync}
-                title={
-                  syncState === 'supabase_connected'
-                    ? 'Conectado ao Supabase PostgreSQL'
-                    : syncState === 'supabase_syncing'
-                      ? 'Sincronizando com Supabase...'
-                      : syncState === 'connected'
-                        ? 'Conectado ao Cloud DB'
-                        : syncState === 'syncing'
-                          ? 'Sincronizando...'
-                          : 'Modo Local (Cache Seguro)'
-                }
-                className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-neutral-100 text-neutral-700 border border-neutral-200 cursor-pointer hover:bg-neutral-200/80 transition-colors"
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    syncState === 'supabase_connected'
-                      ? 'bg-emerald-600'
-                      : syncState === 'connected'
-                        ? 'bg-black'
-                        : syncState === 'supabase_syncing' || syncState === 'syncing'
-                          ? 'bg-neutral-500'
-                          : 'bg-neutral-400'
-                  }`}
-                />
-                <span className="text-[11px] font-mono">
-                  {syncState === 'supabase_connected'
-                    ? 'Supabase'
-                    : syncState === 'supabase_syncing'
-                      ? 'Sync...'
-                      : syncState === 'connected'
-                        ? 'Online'
-                        : syncState === 'syncing'
-                          ? 'Sync...'
-                          : 'Local'}
-                </span>
-                {onTriggerSync && (
-                  <RefreshCw
-                    className={`w-3 h-3 ml-0.5 text-neutral-500 ${
-                      syncState === 'syncing' || syncState === 'supabase_syncing'
-                        ? 'animate-spin'
-                        : ''
-                    }`}
-                  />
-                )}
-              </button>
-
               {/* Wishlist / Favoritos Button */}
               <button
                 type="button"

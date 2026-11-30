@@ -217,6 +217,7 @@ export interface StoreSettingsRecord {
   id: number;
   whatsappNumber: string;
   storeName: string;
+  bankBalance?: number;
 }
 
 export interface AdminUserRecord {

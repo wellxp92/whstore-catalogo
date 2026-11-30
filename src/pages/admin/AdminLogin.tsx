@@ -3,8 +3,10 @@ import {
   ArrowLeft,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Lock,
+  RefreshCw,
   ScanFace,
   ShieldCheck,
   Smartphone,
@@ -12,6 +14,12 @@ import {
 import { motion, useReducedMotion } from 'motion/react';
 import { SkeletonBlock, TopProgressBar } from '../../components/admin/MotionPrimitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
+import {
+  clearCustomApiBaseUrl,
+  getApiBaseUrl,
+  getCustomApiBaseUrl,
+  setCustomApiBaseUrl,
+} from '../../lib/apiUrl.ts';
 
 interface AdminLoginProps {
   onBackToCatalog: () => void;
@@ -20,12 +28,14 @@ interface AdminLoginProps {
 export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
   const {
     adminStatus,
+    backendAvailable,
     loading,
     authError,
     loginWithPassword,
     bootstrapPassword,
     loginWithBiometric,
     loginWithGoogle,
+    refreshAdminStatus,
   } = useAuth();
   const reduced = useReducedMotion();
 
@@ -33,6 +43,9 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [connectingServer, setConnectingServer] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
+  const [hasCustomServer, setHasCustomServer] = useState(() => Boolean(getCustomApiBaseUrl()));
   const [localError, setLocalError] = useState<string | null>(null);
 
   const isConfigured = adminStatus?.hasPasswordConfigured ?? true;
@@ -87,12 +100,44 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
     }
   };
 
+  const handleConnectServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    setConnectingServer(true);
+    try {
+      const saved = setCustomApiBaseUrl(serverUrlInput);
+      setServerUrlInput(saved);
+      setHasCustomServer(true);
+      const ok = await refreshAdminStatus();
+      if (!ok) {
+        setLocalError(
+          'Não foi possível conectar ao servidor neste endereço. Verifique se a URL do app publicado está correta e online.'
+        );
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Endereço do servidor inválido.');
+    } finally {
+      setConnectingServer(false);
+    }
+  };
+
+  const handleResetServer = async () => {
+    setLocalError(null);
+    clearCustomApiBaseUrl();
+    setServerUrlInput(getApiBaseUrl());
+    setHasCustomServer(false);
+    setConnectingServer(true);
+    await refreshAdminStatus();
+    setConnectingServer(false);
+  };
+
   const displayError = localError || authError;
+  const isOfflineStatic = backendAvailable === false;
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col justify-between">
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col justify-between pb-14 sm:pb-0">
       <div className="fixed top-0 left-0 right-0 z-30">
-        <TopProgressBar active={loading || submitting} />
+        <TopProgressBar active={loading || submitting || connectingServer} />
       </div>
 
       <div className="flex items-center justify-between max-w-6xl w-full mx-auto p-4 sm:p-6 md:px-10">
@@ -125,18 +170,80 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
               Painel Comercial WH Store
             </h1>
             <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-              {!adminStatus
-                ? 'Verificando segurança do aparelho e configurações de acesso...'
-                : isConfigured
-                  ? 'Digite a senha do lojista ou use sua biometria neste aparelho para gerenciar vendas, estoque e financeiro.'
-                  : 'Primeiro acesso detectado: defina a senha única do lojista. Ela funcionará em qualquer link oficial da loja.'}
+              {isOfflineStatic
+                ? 'Este endereço exibe apenas a vitrine pública para os clientes. Conecte ao servidor da loja para abrir o Painel Admin no celular.'
+                : !adminStatus
+                  ? 'Verificando segurança do aparelho e configurações de acesso...'
+                  : isConfigured
+                    ? 'Digite a senha do lojista ou use sua biometria neste aparelho para gerenciar vendas, estoque e financeiro.'
+                    : 'Primeiro acesso detectado: defina a senha única do lojista. Ela funcionará em qualquer link oficial da loja.'}
             </p>
           </div>
 
-          {!adminStatus && loading ? (
+          {!adminStatus && loading && !isOfflineStatic ? (
             <div className="space-y-3 py-2">
               <SkeletonBlock className="h-11 w-full bg-zinc-800" />
               <SkeletonBlock className="h-11 w-full bg-zinc-800" />
+            </div>
+          ) : isOfflineStatic ? (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-xs text-amber-100 leading-relaxed space-y-2">
+                <p className="font-semibold text-amber-300">
+                  Servidor administrativo não conectado neste endereço
+                </p>
+                <p>
+                  No Netlify fica apenas a <strong>vitrine pública</strong> dos clientes. Para usar o
+                  Painel Admin pelo celular, abra o link oficial do app publicado ou conecte o
+                  endereço do servidor da loja abaixo:
+                </p>
+              </div>
+
+              {displayError && (
+                <div className="p-3.5 rounded-lg bg-red-950/60 border border-red-800/70 text-xs text-red-200 leading-relaxed">
+                  {displayError}
+                </div>
+              )}
+
+              <form onSubmit={handleConnectServer} className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Endereço do Servidor Admin (HTTPS)
+                  </label>
+                  <div className="relative">
+                    <Globe className="h-4 w-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="url"
+                      required
+                      value={serverUrlInput}
+                      onChange={(e) => setServerUrlInput(e.target.value)}
+                      placeholder="https://seu-servidor-whstore.run.app"
+                      className="w-full pl-10 pr-3 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={connectingServer}
+                    className="flex-1 py-2.5 px-4 rounded-lg bg-white text-zinc-950 font-semibold text-xs sm:text-sm hover:bg-zinc-100 transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${connectingServer ? 'animate-spin' : ''}`} />
+                    <span>{connectingServer ? 'Conectando...' : 'Conectar Servidor'}</span>
+                  </button>
+
+                  {hasCustomServer && (
+                    <button
+                      type="button"
+                      onClick={handleResetServer}
+                      disabled={connectingServer}
+                      className="py-2.5 px-3 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  )}
+                </div>
+              </form>
             </div>
           ) : (
             <>
@@ -244,19 +351,24 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
 
           <div className="pt-4 border-t border-zinc-800 text-xs text-zinc-400 flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5">
-              <Smartphone className="h-3.5 w-3.5 text-amber-400" />
-              {adminStatus?.currentDeviceAuthorized
-                ? `Aparelho reconhecido (Slot ${adminStatus.currentDeviceSlot} de ${maxDevices})`
-                : `${deviceCount} de ${maxDevices} aparelhos vinculados`}
+              <Smartphone className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+              {isOfflineStatic || !adminStatus
+                ? 'Aguardando conexão segura'
+                : adminStatus.currentDeviceAuthorized
+                  ? `Aparelho reconhecido (Slot ${adminStatus.currentDeviceSlot} de ${maxDevices})`
+                  : `${deviceCount} de ${maxDevices} aparelhos vinculados`}
             </span>
-            <span className="text-zinc-500">Mesma senha em qualquer link</span>
+            {!isOfflineStatic && (
+              <span className="text-zinc-500">Mesma senha em qualquer link</span>
+            )}
           </div>
         </div>
       </motion.div>
 
-      <div className="max-w-6xl w-full mx-auto text-center text-xs text-zinc-600 p-6">
+      <div className="max-w-6xl w-full mx-auto text-center text-xs text-zinc-600 p-6 pb-8">
         WH Store · Prata 925, Banho Ouro 18k &amp; Relógios
       </div>
     </div>
   );
 }
+

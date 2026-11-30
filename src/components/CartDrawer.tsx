@@ -13,6 +13,7 @@ import {
   Copy,
 } from 'lucide-react';
 import { CartItem } from '../types.ts';
+import { resolveApiUrl } from '../lib/apiUrl.ts';
 import { FALLBACK_PRODUCT_IMAGE, formatCurrency } from '../services/storage.ts';
 
 interface CartDrawerProps {
@@ -130,7 +131,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     try {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 5000);
-      const res = await fetch('/api/public/whatsapp-intent', {
+      const res = await fetch(resolveApiUrl('/api/public/whatsapp-intent'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

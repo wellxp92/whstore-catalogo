@@ -61,6 +61,17 @@ export async function fetchProductsFromSupabase(): Promise<Product[] | null> {
   }
 }
 
+function generateUuidV4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 export async function saveProductToSupabase(
   product: Product
 ): Promise<{ ok: boolean; error?: string }> {
@@ -86,13 +97,12 @@ export async function saveProductToSupabase(
     if (existingCat?.id) {
       categoryId = existingCat.id;
     } else if (slug) {
-      const catId = `cat-${slug}-${Date.now().toString(36)}`;
       const { data: insertedCat } = await client
         .from('categories')
-        .upsert({ id: catId, slug, name: product.category, display_order: 99 }, { onConflict: 'name' })
+        .upsert({ slug, name: product.category, display_order: 99 }, { onConflict: 'name' })
         .select('id')
         .maybeSingle();
-      categoryId = insertedCat?.id || catId;
+      categoryId = insertedCat?.id || null;
     }
 
     const { error: prodError } = await client.from('products').upsert(
@@ -120,9 +130,16 @@ export async function saveProductToSupabase(
     ).filter((url) => Boolean(url && url.trim()));
 
     if (imagesList.length > 0) {
-      await client.from('product_images').delete().eq('product_id', product.id);
+      const { error: delError } = await client
+        .from('product_images')
+        .delete()
+        .eq('product_id', product.id);
+      if (delError) {
+        return { ok: false, error: delError.message };
+      }
+
       const imageRows = imagesList.map((url, idx) => ({
-        id: `img-${product.id}-${idx}-${Date.now().toString(36)}`,
+        id: generateUuidV4(),
         product_id: product.id,
         image_url: url,
         display_order: idx,
