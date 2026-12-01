@@ -31,6 +31,9 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
     backendAvailable,
     loading,
     authError,
+    deviceLimitSlots,
+    pendingReplaceAuth,
+    clearDeviceLimitPrompt,
     loginWithPassword,
     bootstrapPassword,
     loginWithBiometric,
@@ -95,6 +98,22 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
       await loginWithBiometric();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Biometria não reconhecida.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReplaceDeviceSlot = async (slotNumber: number) => {
+    setLocalError(null);
+    setSubmitting(true);
+    try {
+      if (pendingReplaceAuth === 'google') {
+        await loginWithGoogle(slotNumber);
+      } else {
+        await loginWithPassword(password, slotNumber);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao substituir dispositivo.');
     } finally {
       setSubmitting(false);
     }
@@ -253,6 +272,57 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
                 </div>
               )}
 
+              {deviceLimitSlots && deviceLimitSlots.length > 0 && (
+                <div className="p-3.5 rounded-lg bg-amber-950/40 border border-amber-700/60 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-amber-300">
+                      Substituir 1 dos 3 aparelhos vinculados
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalError(null);
+                        clearDeviceLimitPrompt();
+                      }}
+                      className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                  <div className="space-y-2">
+                    {deviceLimitSlots.map((slot) => (
+                      <div
+                        key={slot.slotNumber}
+                        className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-950 border border-zinc-800"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            Slot {slot.slotNumber}: {slot.deviceName || 'Dispositivo'}
+                          </p>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            Último acesso:{' '}
+                            {new Date(slot.lastUsedAt).toLocaleDateString('pt-BR', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => handleReplaceDeviceSlot(slot.slotNumber)}
+                          className="px-3 py-1.5 rounded-md bg-amber-400 text-zinc-950 text-[11px] font-semibold hover:bg-amber-300 shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          {submitting ? 'Entrando...' : 'Substituir'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {canUseBiometric && (
                 <button
                   type="button"
@@ -339,7 +409,7 @@ export function AdminLogin({ onBackToCatalog }: AdminLoginProps) {
 
               <button
                 type="button"
-                onClick={loginWithGoogle}
+                onClick={() => loginWithGoogle()}
                 disabled={loading || submitting}
                 className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-200 font-medium text-xs hover:bg-zinc-800/80 transition-colors flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
               >

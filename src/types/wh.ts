@@ -244,6 +244,14 @@ export interface AuthorizedDeviceRecord {
   isCurrentDevice?: boolean;
 }
 
+export interface OccupiedDeviceSlotSummary {
+  slotNumber: number;
+  deviceName: string;
+  platform: string;
+  authMethod: string;
+  lastUsedAt: string;
+}
+
 export interface AdminStatusResponse {
   hasPasswordConfigured: boolean;
   hasEnvOverride: boolean;

@@ -61,7 +61,7 @@ export async function fetchProductsFromSupabase(): Promise<Product[] | null> {
   }
 }
 
-function generateUuidV4(): string {
+export function generateUuidV4(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -70,6 +70,19 @@ function generateUuidV4(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+export function buildSupabaseProductImageRows(productId: string, imagesList: string[]) {
+  return imagesList
+    .map((url) => url.trim())
+    .filter(Boolean)
+    .map((url, idx) => ({
+      id: generateUuidV4(),
+      product_id: productId,
+      image_url: url,
+      display_order: idx,
+      is_cover: idx === 0,
+    }));
 }
 
 export async function saveProductToSupabase(
@@ -138,13 +151,7 @@ export async function saveProductToSupabase(
         return { ok: false, error: delError.message };
       }
 
-      const imageRows = imagesList.map((url, idx) => ({
-        id: generateUuidV4(),
-        product_id: product.id,
-        image_url: url,
-        display_order: idx,
-        is_cover: idx === 0,
-      }));
+      const imageRows = buildSupabaseProductImageRows(product.id, imagesList);
       const { error: imgError } = await client.from('product_images').insert(imageRows);
       if (imgError) {
         return { ok: false, error: imgError.message };

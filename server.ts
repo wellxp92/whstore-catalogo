@@ -72,6 +72,7 @@ const DEFAULT_ALLOWED_STOREFRONT_ORIGINS = [
   'https://whstore.netlify.app',
   'https://whstore.pages.dev',
   'https://whstore.workers.dev',
+  'https://wh-store-cat-logo-gest-o-comercial.ai.studio',
 ];
 
 const configuredCorsOrigins = new Set(
@@ -100,7 +101,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Device-Id, X-Device-Name, X-Device-Platform, traceparent, tracestate'
+      'Content-Type, Authorization, X-Device-Id, X-Device-Name, X-Device-Platform, X-Replace-Slot, traceparent, tracestate'
     );
   }
   if (req.method === 'OPTIONS') {
@@ -745,11 +746,12 @@ app.post('/api/auth/login-password', async (req, res) => {
     await ensureInitialCatalogSeed();
     const cfg = await getStoreSecurityConfig();
 
-    const { password, deviceId, deviceName, platform } = req.body as {
+    const { password, deviceId, deviceName, platform, replaceSlot } = req.body as {
       password?: string;
       deviceId?: string;
       deviceName?: string;
       platform?: string;
+      replaceSlot?: number;
     };
 
     const cleanPassword = (password || '').trim();
@@ -779,9 +781,14 @@ app.post('/api/auth/login-password', async (req, res) => {
       platform: platform || '',
       authMethod: 'password',
       email: cfg.ownerEmail,
+      replaceSlot: typeof replaceSlot === 'number' ? replaceSlot : Number(replaceSlot) || undefined,
     });
     if (!slotRes.ok) {
-      return res.status(slotRes.status).json({ error: slotRes.error });
+      return res.status(slotRes.status).json({
+        error: slotRes.error,
+        ...(slotRes.code ? { code: slotRes.code } : {}),
+        ...(slotRes.slots ? { slots: slotRes.slots } : {}),
+      });
     }
 
     const [ownerRow] = await db
@@ -1014,8 +1021,8 @@ app.patch('/api/admin/security/emails', requireAuth, requireRole(['admin']), asy
 
 app.patch('/api/admin/security/password', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
   try {
-    const { password } = req.body as { password?: string };
-    const clean = (password || '').trim();
+    const { password, newPassword } = req.body as { password?: string; newPassword?: string };
+    const clean = (password || newPassword || '').trim();
     if (clean.length < 4 || clean.length > 64) {
       return res.status(400).json({ error: 'A senha deve ter entre 4 e 64 caracteres.' });
     }

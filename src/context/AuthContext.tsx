@@ -7,7 +7,11 @@ import {
 } from '../lib/deviceIdentity.ts';
 import { resolveApiUrl } from '../lib/apiUrl.ts';
 import { trackClientEvent } from '../lib/observability.ts';
-import type { AdminStatusResponse, AdminUserRecord } from '../types/wh.ts';
+import type {
+  AdminStatusResponse,
+  AdminUserRecord,
+  OccupiedDeviceSlotSummary,
+} from '../types/wh.ts';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -18,10 +22,13 @@ interface AuthContextValue {
   backendAvailable: boolean | null;
   loading: boolean;
   authError: string | null;
-  loginWithPassword: (password: string) => Promise<void>;
+  deviceLimitSlots: OccupiedDeviceSlotSummary[] | null;
+  pendingReplaceAuth: 'password' | 'google' | null;
+  clearDeviceLimitPrompt: () => void;
+  loginWithPassword: (password: string, replaceSlot?: number) => Promise<void>;
   bootstrapPassword: (password: string) => Promise<void>;
   loginWithBiometric: () => Promise<void>;
-  loginWithGoogle: () => Promise<void>;
+  loginWithGoogle: (replaceSlot?: number) => Promise<void>;
   refreshAdminStatus: () => Promise<boolean>;
   logout: () => Promise<void>;
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
@@ -37,6 +44,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [deviceLimitSlots, setDeviceLimitSlots] = useState<OccupiedDeviceSlotSummary[] | null>(null);
+  const [pendingReplaceAuth, setPendingReplaceAuth] = useState<'password' | 'google' | null>(null);
+
+  const clearDeviceLimitPrompt = useCallback(() => {
+    setDeviceLimitSlots(null);
+    setPendingReplaceAuth(null);
+    setAuthError(null);
+  }, []);
 
   // Server-signed admin session token held strictly in JS memory (never localStorage/sessionStorage)
   const memorySessionTokenRef = useRef<string | null>(null);
@@ -89,13 +104,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const syncUserProfile = useCallback(
-    async (user: User) => {
+    async (user: User, replaceSlot?: number) => {
       try {
         const token = await user.getIdToken();
         const res = await fetch(resolveApiUrl('/api/admin/me'), {
           headers: {
             Authorization: `Bearer ${token}`,
             ...getDeviceHeaders(),
+            ...(replaceSlot ? { 'X-Replace-Slot': String(replaceSlot) } : {}),
           },
         });
         const contentType = res.headers.get('content-type') || '';
@@ -108,13 +124,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setBackendAvailable(true);
         const body = await res.json().catch(() => ({}));
         if (!res.ok) {
-          if (res.status === 403) {
+          if (body.code === 'DEVICE_LIMIT_REACHED' && Array.isArray(body.slots)) {
+            setDeviceLimitSlots(body.slots as OccupiedDeviceSlotSummary[]);
+            setPendingReplaceAuth('google');
+          } else if (res.status === 403) {
             await signOut(auth).catch(() => {});
           }
           throw new Error(body.error || 'Falha ao validar acesso administrativo.');
         }
         setDbUser(body.user);
         setDeviceSlot(body.deviceSlot ?? null);
+        setDeviceLimitSlots(null);
+        setPendingReplaceAuth(null);
         setAuthError(null);
       } catch (err) {
         setDbUser(null);
@@ -140,7 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, [syncUserProfile, refreshAdminStatus]);
 
-  const loginWithPassword = async (password: string) => {
+  const loginWithPassword = async (password: string, replaceSlot?: number) => {
     setAuthError(null);
     const d = deviceDesc.current;
     const res = await fetch(resolveApiUrl('/api/auth/login-password'), {
@@ -154,10 +175,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         deviceId: d.deviceId,
         deviceName: d.deviceName,
         platform: d.platform,
+        ...(replaceSlot ? { replaceSlot } : {}),
       }),
     });
     const data = await parseAuthJsonResponse(res);
     if (!res.ok) {
+      if (data.code === 'DEVICE_LIMIT_REACHED' && Array.isArray(data.slots)) {
+        setDeviceLimitSlots(data.slots as OccupiedDeviceSlotSummary[]);
+        setPendingReplaceAuth('password');
+      }
       const msg = data.error || 'Não foi possível validar a senha.';
       setAuthError(msg);
       throw new Error(msg);
@@ -168,6 +194,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     memorySessionTokenRef.current = data.token;
     setDbUser(data.user);
     setDeviceSlot(data.slotNumber ?? null);
+    setDeviceLimitSlots(null);
+    setPendingReplaceAuth(null);
     setAuthError(null);
     await refreshAdminStatus();
   };
@@ -251,12 +279,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const loginWithGoogle = async () => {
+  const loginWithGoogle = async (replaceSlot?: number) => {
     setAuthError(null);
     try {
+      if (replaceSlot && auth.currentUser) {
+        await syncUserProfile(auth.currentUser, replaceSlot);
+        await refreshAdminStatus();
+        return;
+      }
       const cred = await signInWithPopup(auth, googleAuthProvider);
       if (cred.user) {
-        await syncUserProfile(cred.user);
+        await syncUserProfile(cred.user, replaceSlot);
         await refreshAdminStatus();
       }
     } catch (err) {
@@ -355,6 +388,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         backendAvailable,
         loading,
         authError,
+        deviceLimitSlots,
+        pendingReplaceAuth,
+        clearDeviceLimitPrompt,
         loginWithPassword,
         bootstrapPassword,
         loginWithBiometric,

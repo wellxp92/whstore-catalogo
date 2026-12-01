@@ -31,7 +31,12 @@ import {
   findProductByUrlTarget,
   slugifyProductName,
 } from '../src/utils/productUrl.ts';
-import { sanitizeApiBaseUrl } from '../src/lib/apiUrl.ts';
+import {
+  DEFAULT_PUBLISHED_API_BASE_URL,
+  isStaticSplitHost,
+  sanitizeApiBaseUrl,
+} from '../src/lib/apiUrl.ts';
+import { buildSupabaseProductImageRows, generateUuidV4 } from '../src/services/products.ts';
 
 test('calculateSuggestedPrice applies 35% profit + R$ 10 operational + 5.1% fee accurately', () => {
   const res = calculateSuggestedPrice(100);
@@ -294,5 +299,31 @@ test('sanitizeApiBaseUrl accepts valid HTTPS or localhost URLs and rejects unsaf
   assert.equal(sanitizeApiBaseUrl('javascript:alert(1)'), '');
   assert.equal(sanitizeApiBaseUrl('https://user:pass@evil.com'), '');
   assert.equal(sanitizeApiBaseUrl('https://whstore-api.run.app/?token=1'), '');
+  assert.equal(isStaticSplitHost('whstore.netlify.app'), true);
+  assert.equal(isStaticSplitHost('preview--whstore.netlify.app'), true);
+  assert.equal(isStaticSplitHost('wh-store-cat-logo-gest-o-comercial.ai.studio'), false);
+  assert.equal(
+    sanitizeApiBaseUrl(DEFAULT_PUBLISHED_API_BASE_URL),
+    'https://wh-store-cat-logo-gest-o-comercial.ai.studio'
+  );
+});
+
+test('buildSupabaseProductImageRows generates valid RFC-4122 UUID v4 IDs instead of img-prod strings', () => {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  assert.match(generateUuidV4(), uuidRegex);
+
+  const rows = buildSupabaseProductImageRows('prod-1796142714280', [
+    'https://mtgthmajyipmyufvnjag.supabase.co/storage/v1/object/public/product-images/a.webp',
+    '  ',
+    'https://mtgthmajyipmyufvnjag.supabase.co/storage/v1/object/public/product-images/b.webp',
+  ]);
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].id, uuidRegex);
+  assert.match(rows[1].id, uuidRegex);
+  assert.notEqual(rows[0].id, rows[1].id);
+  assert.equal(rows[0].product_id, 'prod-1796142714280');
+  assert.equal(rows[0].is_cover, true);
+  assert.equal(rows[1].is_cover, false);
+  assert.equal(rows[1].display_order, 1);
 });
 

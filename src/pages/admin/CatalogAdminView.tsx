@@ -33,7 +33,7 @@ import { fetchBannerFromSupabase, saveBannerToSupabase } from '../../services/ba
 import {
   calculateInstallments,
   generateSmartDescription,
-  optimizeImageFile,
+  prepareOptimizedImageUrl,
   uploadVideoToSupabaseStorage,
   validateImageFile,
   validateVideoFile,
@@ -476,13 +476,22 @@ export function CatalogAdminView() {
 
     setImageOptimizing(true);
     try {
-      const opt = await optimizeImageFile(file, 1600, 0.88);
+      const prefix =
+        slotKey === 'banner'
+          ? 'banner_hero'
+          : `products_${productForm.id || 'novo'}_${slotKey}`;
+      const res = await prepareOptimizedImageUrl(file, prefix, 1400, 0.86);
       if (slotKey === 'banner') {
-        setBannerForm((prev) => ({ ...prev, image: opt.dataUrl }));
+        setBannerForm((prev) => ({ ...prev, image: res.imageUrl }));
       } else {
-        setProductForm((prev) => ({ ...prev, [slotKey]: opt.dataUrl }));
+        setProductForm((prev) => ({ ...prev, [slotKey]: res.imageUrl }));
       }
-      showStatus('success', `Foto otimizada (${opt.width}x${opt.height}px) pronta!`);
+      showStatus(
+        'success',
+        res.uploadedToCloud
+          ? `Foto salva na nuvem (${res.width}x${res.height}px)!`
+          : `Foto otimizada (${res.width}x${res.height}px) pronta!`
+      );
     } catch {
       showStatus('error', 'Falha ao otimizar imagem.');
     } finally {
@@ -611,7 +620,7 @@ export function CatalogAdminView() {
   };
 
   return (
-    <div className="space-y-4 sm:space-y-6">
+    <div className="space-y-4 sm:space-y-6 pb-24 sm:pb-8">
       <TopProgressBar active={loading || saving || syncingSql} />
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4">

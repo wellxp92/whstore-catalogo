@@ -21,7 +21,7 @@ import {
 import { useAuth } from '../../context/AuthContext.tsx';
 import { calculateSuggestedPrice } from '../../lib/pricing.ts';
 import { fetchCategoriesFromSupabase } from '../../services/categories.ts';
-import { optimizeImageFile, validateImageFile } from '../../services/mediaTools.ts';
+import { prepareOptimizedImageUrl, validateImageFile } from '../../services/mediaTools.ts';
 import { DEFAULT_STORE_CATEGORIES } from '../../services/storage.ts';
 import type { ProductRecord, StockMovementRecord } from '../../types/wh.ts';
 import { formatBRL, formatDateTimeBR } from '../../utils/format.ts';
@@ -320,8 +320,9 @@ export function StockView() {
     setUploadingImage(true);
     setProductFormError(null);
     try {
-      const { dataUrl } = await optimizeImageFile(file, 1400, 0.88);
-      setImageUrl(dataUrl);
+      const prefix = `stock_${editing?.sku || sku || 'novo'}`;
+      const res = await prepareOptimizedImageUrl(file, prefix, 1400, 0.86);
+      setImageUrl(res.imageUrl);
     } catch (err) {
       setProductFormError(
         err instanceof Error ? err.message : 'Não foi possível processar a imagem selecionada.'

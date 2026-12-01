@@ -44,15 +44,30 @@ export async function getStoreSecurityConfig() {
   };
 }
 
+export interface OccupiedDeviceSlotSummary {
+  slotNumber: number;
+  deviceName: string;
+  platform: string;
+  authMethod: string;
+  lastUsedAt: string;
+}
+
 export async function ensureDeviceSlotAuthorized(params: {
   deviceIdRaw: string | undefined;
   deviceName?: string;
   platform?: string;
   authMethod?: string;
   email?: string;
+  replaceSlot?: number;
 }): Promise<
   | { ok: true; slotNumber: number; device: typeof authorizedDevices.$inferSelect }
-  | { ok: false; status: number; error: string }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      code?: 'DEVICE_LIMIT_REACHED';
+      slots?: OccupiedDeviceSlotSummary[];
+    }
 > {
   const deviceId = sanitizeDeviceId(params.deviceIdRaw);
   if (!deviceId) {
@@ -96,12 +111,43 @@ export async function ensureDeviceSlotAuthorized(params: {
   }
 
   if (freeSlot === null) {
-    return {
-      ok: false,
-      status: 403,
-      error:
-        'Limite de 3 aparelhos autorizados atingido. Remova ou substitua um aparelho nas Configurações antes de acessar neste dispositivo.',
-    };
+    const requestedReplace = Number(params.replaceSlot);
+    if ([1, 2, 3].includes(requestedReplace)) {
+      const targetRow = allDevices.find((d) => d.slotNumber === requestedReplace);
+      if (targetRow) {
+        const [replaced] = await db
+          .update(authorizedDevices)
+          .set({
+            deviceId,
+            deviceName: cleanName,
+            platform: cleanPlatform,
+            authMethod: params.authMethod || 'password',
+            registeredByEmail: cleanEmail,
+            webauthnCredentialId: '',
+            webauthnPublicKey: '',
+            lastUsedAt: new Date(),
+          })
+          .where(eq(authorizedDevices.id, targetRow.id))
+          .returning();
+        return { ok: true, slotNumber: replaced.slotNumber, device: replaced };
+      }
+      freeSlot = requestedReplace;
+    } else {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DEVICE_LIMIT_REACHED',
+        error:
+          'Limite de 3 aparelhos autorizados atingido. Escolha abaixo qual aparelho antigo deseja substituir para entrar neste dispositivo.',
+        slots: allDevices.map((d) => ({
+          slotNumber: d.slotNumber,
+          deviceName: d.deviceName,
+          platform: d.platform,
+          authMethod: d.authMethod,
+          lastUsedAt: d.lastUsedAt.toISOString(),
+        })),
+      };
+    }
   }
 
   const [created] = await db
@@ -277,6 +323,10 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
 
     const headerDeviceId =
       typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : '';
+    const replaceSlotHeader =
+      typeof req.headers['x-replace-slot'] === 'string'
+        ? Number(req.headers['x-replace-slot'])
+        : undefined;
     const deviceCheck = await ensureDeviceSlotAuthorized({
       deviceIdRaw: headerDeviceId,
       deviceName:
@@ -289,9 +339,14 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
           : '',
       authMethod: 'google',
       email,
+      replaceSlot: replaceSlotHeader,
     });
     if (!deviceCheck.ok) {
-      return res.status(deviceCheck.status).json({ error: deviceCheck.error });
+      return res.status(deviceCheck.status).json({
+        error: deviceCheck.error,
+        ...(deviceCheck.code ? { code: deviceCheck.code } : {}),
+        ...(deviceCheck.slots ? { slots: deviceCheck.slots } : {}),
+      });
     }
     req.deviceId = deviceCheck.device.deviceId;
     req.deviceSlot = deviceCheck.slotNumber;

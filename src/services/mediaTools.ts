@@ -73,6 +73,69 @@ export async function optimizeImageFile(
   });
 }
 
+function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string; contentType: string } | null {
+  const match = dataUrl.match(/^data:(image\/[a-z0-9+.-]+);base64,(.+)$/i);
+  if (!match) return null;
+  const contentType = match[1].toLowerCase();
+  const ext = contentType.includes('webp') ? 'webp' : contentType.includes('png') ? 'png' : 'jpg';
+  const binary = atob(match[2]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return { blob: new Blob([bytes], { type: contentType }), ext, contentType };
+}
+
+export async function uploadImageToSupabaseStorage(
+  dataUrl: string,
+  filePrefix: string
+): Promise<{ success: boolean; url?: string }> {
+  if (!isSupabaseConfigured()) return { success: false };
+  const client = getSupabaseClient();
+  if (!client) return { success: false };
+
+  const converted = dataUrlToBlob(dataUrl);
+  if (!converted) return { success: false };
+
+  const safePrefix = filePrefix.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'item';
+  const filePath = `${safePrefix}_${Date.now()}.${converted.ext}`;
+
+  for (const bucket of ['product-images', 'product-media', 'catalog']) {
+    try {
+      const { error } = await client.storage.from(bucket).upload(filePath, converted.blob, {
+        upsert: true,
+        contentType: converted.contentType,
+      });
+      if (!error) {
+        const { data } = client.storage.from(bucket).getPublicUrl(filePath);
+        if (data?.publicUrl) {
+          return { success: true, url: data.publicUrl };
+        }
+      }
+    } catch {
+      // Try next bucket or fall back to dataUrl
+    }
+  }
+
+  return { success: false };
+}
+
+export async function prepareOptimizedImageUrl(
+  file: File,
+  filePrefix: string,
+  maxDimension = 1400,
+  quality = 0.85
+): Promise<{ imageUrl: string; uploadedToCloud: boolean; width: number; height: number }> {
+  const opt = await optimizeImageFile(file, maxDimension, quality);
+  const uploaded = await uploadImageToSupabaseStorage(opt.dataUrl, filePrefix);
+  return {
+    imageUrl: uploaded.success && uploaded.url ? uploaded.url : opt.dataUrl,
+    uploadedToCloud: Boolean(uploaded.success && uploaded.url),
+    width: opt.width,
+    height: opt.height,
+  };
+}
+
 export async function uploadVideoToSupabaseStorage(
   file: File,
   productId: string
