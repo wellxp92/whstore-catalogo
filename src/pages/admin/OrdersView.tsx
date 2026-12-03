@@ -8,11 +8,14 @@ import {
 import { useAuth } from '../../context/AuthContext.tsx';
 import {
   CREDIT_CARD_INSTALLMENT_RATES,
+  type PaymentSplitInput,
   calculateCardFee,
   formatCreditCardMethod,
   isCreditCardPaymentMethod,
   parseCardFeePercent,
   parseCardInstallments,
+  parseFormattedPaymentSplits,
+  resolveOrderPaymentSplits,
 } from '../../lib/pricing.ts';
 import type {
   CustomerSummaryRecord,
@@ -49,6 +52,40 @@ const MONTH_OPTIONS = [
 ];
 
 const INSTALLMENT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const MIXED_PAYMENT_OPTION = '__mixed__';
+const SPLIT_METHOD_CHOICES = [
+  'Dinheiro',
+  'Pix',
+  'Cartão de Crédito',
+  'Cartão de Débito',
+  'Crediário',
+];
+
+interface PaymentSplitDraft {
+  method: string;
+  amount: string;
+  cardInstallments: number;
+  cardFeeInput: string;
+}
+
+function createSplitDraft(method = 'Pix', amount = ''): PaymentSplitDraft {
+  return {
+    method,
+    amount,
+    cardInstallments: 1,
+    cardFeeInput: CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ','),
+  };
+}
+
+function parseSplitAmountNumber(raw: string): number {
+  const cleaned = raw.trim().replace(/\s+/g, '').replace(',', '.');
+  const num = Number.parseFloat(cleaned);
+  return Number.isFinite(num) && num > 0 ? Number(num.toFixed(2)) : 0;
+}
+
+function stripPixAutoMarker(note: string): string {
+  return (note || '').replace(/\s*\[PixAuto:[^\]]+\]/g, '').trim();
+}
 
 function parsePercentValue(raw: string): number {
   const cleaned = raw.replace(',', '.').replace(/[^0-9.]/g, '');
@@ -69,6 +106,26 @@ function parseFeePercentInput(raw: string, installments: number): number {
   return Math.min(99.99, Number(num.toFixed(2)));
 }
 
+function draftsToSplitInputs(drafts: PaymentSplitDraft[]): PaymentSplitInput[] {
+  return drafts
+    .map((d) => {
+      const amount = parseSplitAmountNumber(d.amount);
+      if (amount <= 0) return null;
+      const isCard = d.method === 'Cartão de Crédito';
+      return {
+        method: d.method,
+        amount,
+        ...(isCard
+          ? {
+              cardInstallments: d.cardInstallments,
+              cardFeePercent: parseFeePercentInput(d.cardFeeInput, d.cardInstallments),
+            }
+          : {}),
+      } as PaymentSplitInput;
+    })
+    .filter((item): item is PaymentSplitInput => item !== null);
+}
+
 export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
   const { apiFetch } = useAuth();
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -81,6 +138,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [pixNotice, setPixNotice] = useState<string | null>(null);
 
   // Order detail / edit modal
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
@@ -93,7 +151,20 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
   const [editCardFeeInput, setEditCardFeeInput] = useState<string>(
     CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ',')
   );
+  const [editSplits, setEditSplits] = useState<PaymentSplitDraft[]>([
+    createSplitDraft('Dinheiro', ''),
+    createSplitDraft('Pix', ''),
+  ]);
   const [receiveAmountInput, setReceiveAmountInput] = useState('');
+  const [receivePaymentMethodInput, setReceivePaymentMethodInput] = useState('Pix');
+  const [receiveCardInstallments, setReceiveCardInstallments] = useState<number>(1);
+  const [receiveCardFeeInput, setReceiveCardFeeInput] = useState<string>(
+    CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ',')
+  );
+  const [receiveSplits, setReceiveSplits] = useState<PaymentSplitDraft[]>([
+    createSplitDraft('Dinheiro', ''),
+    createSplitDraft('Pix', ''),
+  ]);
   const [notesInput, setNotesInput] = useState('');
   const [changeNoteInput, setChangeNoteInput] = useState('');
   const [updatingOrder, setUpdatingOrder] = useState(false);
@@ -114,6 +185,10 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
   const [newCardFeeInput, setNewCardFeeInput] = useState<string>(
     CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ',')
   );
+  const [newSplits, setNewSplits] = useState<PaymentSplitDraft[]>([
+    createSplitDraft('Dinheiro', ''),
+    createSplitDraft('Pix', ''),
+  ]);
   const [newSaleDate, setNewSaleDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [newPaidAmount, setNewPaidAmount] = useState('');
   const [newNotes, setNewNotes] = useState('');
@@ -175,15 +250,44 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     setEditDiscountMode('fixed');
     setDiscountInput(String(order.discount));
     setShippingInput(String(order.shippingCost));
-    const isCard = isCreditCardPaymentMethod(order.paymentMethod);
-    const inst = isCard ? parseCardInstallments(order.paymentMethod) : 1;
-    const savedFee = isCard ? parseCardFeePercent(order.paymentMethod) : null;
-    const initialFee =
-      savedFee ?? CREDIT_CARD_INSTALLMENT_RATES[inst] ?? CREDIT_CARD_INSTALLMENT_RATES[1];
-    setPaymentMethodInput(isCard ? 'Cartão de Crédito' : order.paymentMethod || 'Pix');
-    setEditCardInstallments(inst);
-    setEditCardFeeInput(initialFee.toFixed(2).replace('.', ','));
+
+    const parsedSplits = parseFormattedPaymentSplits(order.paymentMethod);
+    if (parsedSplits.length >= 2) {
+      setPaymentMethodInput(MIXED_PAYMENT_OPTION);
+      setEditSplits(
+        parsedSplits.map((sp) => {
+          const inst = sp.cardInstallments || 1;
+          const fee =
+            sp.cardFeePercent ??
+            CREDIT_CARD_INSTALLMENT_RATES[inst] ??
+            CREDIT_CARD_INSTALLMENT_RATES[1];
+          return {
+            method: sp.method,
+            amount: sp.amount.toFixed(2),
+            cardInstallments: inst,
+            cardFeeInput: fee.toFixed(2).replace('.', ','),
+          };
+        })
+      );
+      setEditCardInstallments(1);
+      setEditCardFeeInput(CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ','));
+    } else {
+      const isCard = isCreditCardPaymentMethod(order.paymentMethod);
+      const inst = isCard ? parseCardInstallments(order.paymentMethod) : 1;
+      const savedFee = isCard ? parseCardFeePercent(order.paymentMethod) : null;
+      const initialFee =
+        savedFee ?? CREDIT_CARD_INSTALLMENT_RATES[inst] ?? CREDIT_CARD_INSTALLMENT_RATES[1];
+      setPaymentMethodInput(isCard ? 'Cartão de Crédito' : order.paymentMethod || 'Pix');
+      setEditCardInstallments(inst);
+      setEditCardFeeInput(initialFee.toFixed(2).replace('.', ','));
+      setEditSplits([createSplitDraft('Dinheiro', ''), createSplitDraft('Pix', '')]);
+    }
+
     setReceiveAmountInput(order.remainingAmount > 0 ? String(order.remainingAmount) : '');
+    setReceivePaymentMethodInput('Pix');
+    setReceiveCardInstallments(1);
+    setReceiveCardFeeInput(CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ','));
+    setReceiveSplits([createSplitDraft('Dinheiro', ''), createSplitDraft('Pix', '')]);
     setNotesInput(order.notes || '');
     setChangeNoteInput('');
     setConfirmDeleteOrder(false);
@@ -246,61 +350,177 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     return calculateCardFee(editGrossTotal, editCardInstallments, editCardFeePercent);
   }, [paymentMethodInput, editGrossTotal, editCardInstallments, editCardFeePercent]);
 
+  const editSplitsResolved = useMemo(() => {
+    if (paymentMethodInput !== MIXED_PAYMENT_OPTION) return null;
+    const inputs = draftsToSplitInputs(editSplits);
+    return resolveOrderPaymentSplits({
+      grossPaid: editGrossTotal,
+      paymentSplits: inputs,
+    });
+  }, [paymentMethodInput, editSplits, editGrossTotal]);
+
+  const receiveCardFeePercent = useMemo(
+    () => parseFeePercentInput(receiveCardFeeInput, receiveCardInstallments),
+    [receiveCardFeeInput, receiveCardInstallments]
+  );
+
+  const receiveSplitsResolved = useMemo(() => {
+    if (receivePaymentMethodInput !== MIXED_PAYMENT_OPTION) return null;
+    const inputs = draftsToSplitInputs(receiveSplits);
+    return resolveOrderPaymentSplits({
+      grossPaid: selectedOrder?.remainingAmount ?? 0,
+      paymentSplits: inputs,
+    });
+  }, [receivePaymentMethodInput, receiveSplits, selectedOrder?.remainingAmount]);
+
+  const showBankBalanceToast = useCallback(
+    (bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null) => {
+      if (!bankBalanceUpdate) return;
+      const sign = bankBalanceUpdate.delta >= 0 ? '+' : '-';
+      setPixNotice(
+        `Valor em Conta (Pix) atualizado automaticamente (${sign}${formatBRL(
+          Math.abs(bankBalanceUpdate.delta)
+        )} → Saldo atual: ${formatBRL(bankBalanceUpdate.newBalance)}).`
+      );
+    },
+    []
+  );
+
   const applyOrderUpdate = async (
     nextStatus: OrderStatus,
     nextPaymentStatus?: 'pendente' | 'parcial' | 'pago' | 'cancelado',
     registerPaymentAmount?: number,
-    overrideChangeNote?: string
+    overrideChangeNote?: string,
+    isReceiptSubmission = false
   ) => {
     if (!selectedOrder) return;
-    setUpdatingOrder(true);
     setModalError(null);
-    try {
-      const resolvedMethod =
-        paymentMethodInput === 'Cartão de Crédito'
-          ? formatCreditCardMethod(editCardInstallments, editCardFeePercent)
-          : paymentMethodInput;
 
-      const data = await apiFetch<{ order: OrderRecord }>(
-        `/api/admin/orders/${selectedOrder.id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({
-            status: nextStatus,
-            paymentStatus: nextPaymentStatus ?? selectedOrder.paymentStatus,
-            ...(canEditOrderItems && nextStatus !== 'cancelado' && editItems.length > 0
-              ? { items: editItems }
-              : {}),
-            discount: editDiscountComputed.amount,
-            ...(editDiscountMode === 'percent'
-              ? { couponDiscount: editDiscountComputed.couponLabel }
-              : {}),
-            shippingCost: Number(shippingInput || 0),
-            paymentMethod: resolvedMethod,
-            ...(paymentMethodInput === 'Cartão de Crédito'
-              ? {
-                  cardInstallments: editCardInstallments,
-                  cardFeePercent: editCardFeePercent,
-                }
-              : {}),
-            ...(registerPaymentAmount && registerPaymentAmount > 0
-              ? { registerPaymentAmount }
-              : {}),
-            notes: notesInput,
-            changeNote: overrideChangeNote ?? changeNoteInput,
-          }),
+    let receiptSplitsPayload: PaymentSplitInput[] | undefined;
+    let effectiveReceiptAmount = registerPaymentAmount;
+
+    if (isReceiptSubmission) {
+      if (receivePaymentMethodInput === MIXED_PAYMENT_OPTION) {
+        const inputs = draftsToSplitInputs(receiveSplits);
+        const sum = Number(inputs.reduce((s, x) => s + x.amount, 0).toFixed(2));
+        if (inputs.length === 0 || sum <= 0) {
+          setModalError('Informe os valores recebidos nas formas de pagamento.');
+          return;
         }
-      );
+        if (sum > selectedOrder.remainingAmount + 0.05) {
+          setModalError(
+            `A soma recebida (${formatBRL(sum)}) ultrapassa o saldo em aberto (${formatBRL(selectedOrder.remainingAmount)}).`
+          );
+          return;
+        }
+        receiptSplitsPayload = inputs;
+        effectiveReceiptAmount = sum;
+      } else if (!effectiveReceiptAmount || effectiveReceiptAmount <= 0) {
+        setModalError('Informe um valor positivo para lançar o recebimento.');
+        return;
+      }
+    }
+
+    let orderSplitsPayload: PaymentSplitInput[] | undefined;
+    let resolvedMethod =
+      paymentMethodInput === 'Cartão de Crédito'
+        ? formatCreditCardMethod(editCardInstallments, editCardFeePercent)
+        : paymentMethodInput;
+
+    if (!isReceiptSubmission && paymentMethodInput === MIXED_PAYMENT_OPTION && nextStatus !== 'cancelado') {
+      const inputs = draftsToSplitInputs(editSplits);
+      const sum = Number(inputs.reduce((s, x) => s + x.amount, 0).toFixed(2));
+      const effectivePaySt = nextPaymentStatus ?? selectedOrder.paymentStatus;
+      if (effectivePaySt === 'pago' && Math.abs(sum - editGrossTotal) > 0.05) {
+        setModalError(
+          `A soma do pagamento misto (${formatBRL(sum)}) deve ser igual ao total da venda (${formatBRL(editGrossTotal)}).`
+        );
+        return;
+      }
+      orderSplitsPayload = inputs;
+      resolvedMethod = resolveOrderPaymentSplits({
+        grossPaid: editGrossTotal,
+        paymentSplits: inputs,
+      }).formattedMethod;
+    }
+
+    setUpdatingOrder(true);
+    try {
+      const data = await apiFetch<{
+        order: OrderRecord;
+        bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+      }>(`/api/admin/orders/${selectedOrder.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: nextStatus,
+          paymentStatus: nextPaymentStatus ?? selectedOrder.paymentStatus,
+          ...(canEditOrderItems && nextStatus !== 'cancelado' && editItems.length > 0
+            ? { items: editItems }
+            : {}),
+          discount: editDiscountComputed.amount,
+          ...(editDiscountMode === 'percent'
+            ? { couponDiscount: editDiscountComputed.couponLabel }
+            : {}),
+          shippingCost: Number(shippingInput || 0),
+          paymentMethod: resolvedMethod,
+          ...(paymentMethodInput === 'Cartão de Crédito'
+            ? {
+                cardInstallments: editCardInstallments,
+                cardFeePercent: editCardFeePercent,
+              }
+            : {}),
+          ...(orderSplitsPayload ? { paymentSplits: orderSplitsPayload } : {}),
+          ...(effectiveReceiptAmount && effectiveReceiptAmount > 0
+            ? {
+                registerPaymentAmount: effectiveReceiptAmount,
+                receiptPaymentMethod:
+                  receivePaymentMethodInput === 'Cartão de Crédito'
+                    ? formatCreditCardMethod(receiveCardInstallments, receiveCardFeePercent)
+                    : receivePaymentMethodInput !== MIXED_PAYMENT_OPTION
+                      ? receivePaymentMethodInput
+                      : undefined,
+                ...(receivePaymentMethodInput === 'Cartão de Crédito'
+                  ? {
+                      receiptCardInstallments: receiveCardInstallments,
+                      receiptCardFeePercent: receiveCardFeePercent,
+                    }
+                  : {}),
+                ...(receiptSplitsPayload ? { receiptPaymentSplits: receiptSplitsPayload } : {}),
+              }
+            : {}),
+          notes: notesInput,
+          changeNote: overrideChangeNote ?? changeNoteInput,
+        }),
+      });
       if (data.order.stockDeducted !== selectedOrder.stockDeducted) {
         apiFetch<{ products: ProductRecord[] }>('/api/admin/products')
           .then((p) => setProducts(p.products))
           .catch(() => undefined);
       }
+      showBankBalanceToast(data.bankBalanceUpdate);
       setSelectedOrder(data.order);
       setEditItems(data.order.items.map((it) => ({ productId: it.productId, quantity: it.quantity })));
       setReceiveAmountInput(
         data.order.remainingAmount > 0 ? String(data.order.remainingAmount) : ''
       );
+      const updatedSplits = parseFormattedPaymentSplits(data.order.paymentMethod);
+      if (updatedSplits.length >= 2) {
+        setPaymentMethodInput(MIXED_PAYMENT_OPTION);
+        setEditSplits(
+          updatedSplits.map((sp) => ({
+            method: sp.method,
+            amount: sp.amount.toFixed(2),
+            cardInstallments: sp.cardInstallments || 1,
+            cardFeeInput: (
+              sp.cardFeePercent ??
+              CREDIT_CARD_INSTALLMENT_RATES[sp.cardInstallments || 1] ??
+              CREDIT_CARD_INSTALLMENT_RATES[1]
+            )
+              .toFixed(2)
+              .replace('.', ','),
+          }))
+        );
+      }
       setOrders((prev) => prev.map((o) => (o.id === data.order.id ? data.order : o)));
       setChangeNoteInput('');
     } catch (err) {
@@ -315,9 +535,14 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     setDeletingOrder(true);
     setModalError(null);
     try {
-      await apiFetch(`/api/admin/orders/${selectedOrder.id}`, {
+      const res = await apiFetch<{
+        ok: boolean;
+        deletedId: number;
+        bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+      }>(`/api/admin/orders/${selectedOrder.id}`, {
         method: 'DELETE',
       });
+      showBankBalanceToast(res.bankBalanceUpdate);
       const deletedId = selectedOrder.id;
       const hadStockDeducted = selectedOrder.stockDeducted;
       setOrders((prev) => prev.filter((o) => o.id !== deletedId));
@@ -345,6 +570,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     setNewPaymentMethod('Pix');
     setNewCardInstallments(1);
     setNewCardFeeInput(CREDIT_CARD_INSTALLMENT_RATES[1].toFixed(2).replace('.', ','));
+    setNewSplits([createSplitDraft('Dinheiro', ''), createSplitDraft('Pix', '')]);
     setNewSaleDate(new Date().toISOString().slice(0, 10));
     setNewPaidAmount('');
     setNewNotes('');
@@ -410,6 +636,17 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     newPaidAmount,
   ]);
 
+  const newSplitsResolved = useMemo(() => {
+    if (newPaymentMethod !== MIXED_PAYMENT_OPTION) return null;
+    const inputs = draftsToSplitInputs(newSplits);
+    return resolveOrderPaymentSplits({
+      grossPaid: confirmPaymentNow
+        ? newOrderGrossTotal
+        : inputs.reduce((s, x) => s + x.amount, 0),
+      paymentSplits: inputs,
+    });
+  }, [newPaymentMethod, newSplits, confirmPaymentNow, newOrderGrossTotal]);
+
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
@@ -417,14 +654,43 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
       setModalError('Adicione pelo menos um produto com estoque disponível.');
       return;
     }
+
+    let splitInputs: PaymentSplitInput[] | undefined;
+    if (newPaymentMethod === MIXED_PAYMENT_OPTION) {
+      splitInputs = draftsToSplitInputs(newSplits);
+      const sum = Number(splitInputs.reduce((s, x) => s + x.amount, 0).toFixed(2));
+      if (confirmPaymentNow) {
+        if (splitInputs.length < 2) {
+          setModalError('No pagamento misto, informe pelo menos 2 formas com valores positivos.');
+          return;
+        }
+        if (Math.abs(sum - newOrderGrossTotal) > 0.05) {
+          setModalError(
+            `A soma das formas de pagamento (${formatBRL(sum)}) deve ser igual ao total da venda (${formatBRL(newOrderGrossTotal)}).`
+          );
+          return;
+        }
+      } else if (sum > newOrderGrossTotal + 0.05) {
+        setModalError(
+          `A soma das entradas (${formatBRL(sum)}) não pode ultrapassar o total (${formatBRL(newOrderGrossTotal)}).`
+        );
+        return;
+      }
+    }
+
     setCreatingOrder(true);
     try {
       const resolvedMethod =
         newPaymentMethod === 'Cartão de Crédito'
           ? formatCreditCardMethod(newCardInstallments, newCardFeePercent)
-          : newPaymentMethod;
+          : newPaymentMethod === MIXED_PAYMENT_OPTION && newSplitsResolved
+            ? newSplitsResolved.formattedMethod
+            : newPaymentMethod;
 
-      await apiFetch('/api/admin/orders', {
+      const res = await apiFetch<{
+        order: OrderRecord;
+        bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+      }>('/api/admin/orders', {
         method: 'POST',
         body: JSON.stringify({
           customerName: newCustomerName,
@@ -440,12 +706,18 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 cardFeePercent: newCardFeePercent,
               }
             : {}),
+          ...(splitInputs && splitInputs.length > 0 ? { paymentSplits: splitInputs } : {}),
           saleDate: newSaleDate,
-          paidAmountInput: confirmPaymentNow ? undefined : Number(newPaidAmount || 0),
+          paidAmountInput: confirmPaymentNow
+            ? undefined
+            : splitInputs && splitInputs.length > 0
+              ? splitInputs.reduce((s, x) => s + x.amount, 0)
+              : Number(newPaidAmount || 0),
           confirmPaymentNow,
           notes: newNotes,
         }),
       });
+      showBankBalanceToast(res.bankBalanceUpdate);
       setNewModalOpen(false);
       await loadData();
     } catch (err) {
@@ -574,6 +846,19 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
           </div>
         </div>
       </div>
+
+      {pixNotice && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-800 flex items-center justify-between gap-2">
+          <span>{pixNotice}</span>
+          <button
+            type="button"
+            onClick={() => setPixNotice(null)}
+            className="text-emerald-700 hover:text-emerald-950 font-semibold text-xs cursor-pointer shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
@@ -1010,38 +1295,199 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
             {/* Receive / Partial Payment Box */}
             {selectedOrder.remainingAmount > 0 && selectedOrder.status !== 'cancelado' && (
               <div className="p-4 rounded-xl bg-amber-50/80 border border-amber-200 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-amber-950">
                     Registrar Recebimento (Saldo em aberto: {formatBRL(selectedOrder.remainingAmount)})
                   </span>
-                </div>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    max={selectedOrder.remainingAmount}
-                    value={receiveAmountInput}
-                    onChange={(e) => setReceiveAmountInput(e.target.value)}
-                    placeholder="Valor recebido (R$)"
-                    className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-amber-300 rounded-lg"
-                  />
-                  <button
-                    type="button"
-                    disabled={updatingOrder || Number(receiveAmountInput || 0) <= 0}
-                    onClick={() =>
-                      applyOrderUpdate(
-                        selectedOrder.status,
-                        undefined,
-                        Number(receiveAmountInput || 0)
-                      )
-                    }
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                  <select
+                    value={receivePaymentMethodInput}
+                    onChange={(e) => setReceivePaymentMethodInput(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-medium text-zinc-900"
                   >
-                    <CheckCircle2 className="h-3.5 w-3.5 text-amber-400" />
-                    Lançar Recebimento
-                  </button>
+                    <option value="Pix">Receber no Pix</option>
+                    <option value="Dinheiro">Receber em Dinheiro</option>
+                    <option value="Cartão de Crédito">Receber no Cartão de Crédito</option>
+                    <option value="Cartão de Débito">Receber no Cartão de Débito</option>
+                    <option value={MIXED_PAYMENT_OPTION}>Pagamento Misto (2+ formas)</option>
+                  </select>
                 </div>
+
+                {receivePaymentMethodInput === MIXED_PAYMENT_OPTION ? (
+                  <div className="space-y-2.5">
+                    {receiveSplits.map((sp, idx) => (
+                      <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                        <select
+                          value={sp.method}
+                          onChange={(e) =>
+                            setReceiveSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, method: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="flex-1 min-w-[140px] px-2.5 py-1.5 text-xs border border-amber-300 rounded-lg bg-white"
+                        >
+                          {SPLIT_METHOD_CHOICES.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={sp.amount}
+                          onChange={(e) =>
+                            setReceiveSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, amount: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="Valor (R$)"
+                          className="w-28 px-2.5 py-1.5 text-xs font-mono border border-amber-300 rounded-lg bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const othersSum = receiveSplits.reduce(
+                              (sum, row, i) => (i === idx ? sum : sum + parseSplitAmountNumber(row.amount)),
+                              0
+                            );
+                            const rem = Math.max(
+                              0,
+                              Number((selectedOrder.remainingAmount - othersSum).toFixed(2))
+                            );
+                            setReceiveSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, amount: rem.toFixed(2) } : row
+                              )
+                            );
+                          }}
+                          className="px-2 py-1.5 text-[11px] font-medium rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 cursor-pointer shrink-0"
+                        >
+                          Completar
+                        </button>
+                        {receiveSplits.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReceiveSplits((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReceiveSplits((prev) => [...prev, createSplitDraft('Dinheiro', '')])
+                        }
+                        className="text-[11px] font-semibold text-amber-950 hover:underline cursor-pointer"
+                      >
+                        + Adicionar forma
+                      </button>
+                      <span className="text-[11px] font-mono text-zinc-700">
+                        Total informado:{' '}
+                        <strong>{formatBRL(receiveSplitsResolved?.totalGrossPaid ?? 0)}</strong>
+                        {(receiveSplitsResolved?.pixPaidAmount ?? 0) > 0 && (
+                          <span className="text-emerald-700 font-semibold ml-2">
+                            (+{formatBRL(receiveSplitsResolved?.pixPaidAmount ?? 0)} no Pix)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={updatingOrder || (receiveSplitsResolved?.totalGrossPaid ?? 0) <= 0}
+                      onClick={() =>
+                        applyOrderUpdate(
+                          selectedOrder.status,
+                          undefined,
+                          receiveSplitsResolved?.totalGrossPaid ?? 0,
+                          undefined,
+                          true
+                        )
+                      }
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5 text-amber-400" />
+                      Lançar Recebimento Misto
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {receivePaymentMethodInput === 'Cartão de Crédito' && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <select
+                          value={receiveCardInstallments}
+                          onChange={(e) => {
+                            const inst = Number(e.target.value);
+                            setReceiveCardInstallments(inst);
+                            setReceiveCardFeeInput(
+                              (CREDIT_CARD_INSTALLMENT_RATES[inst] ?? CREDIT_CARD_INSTALLMENT_RATES[1])
+                                .toFixed(2)
+                                .replace('.', ',')
+                            );
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-mono border border-amber-300 rounded-lg bg-white"
+                        >
+                          {INSTALLMENT_OPTIONS.map((inst) => (
+                            <option key={inst} value={inst}>
+                              {inst}x ({CREDIT_CARD_INSTALLMENT_RATES[inst].toFixed(2).replace('.', ',')}%)
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={receiveCardFeeInput}
+                          onChange={(e) => setReceiveCardFeeInput(e.target.value)}
+                          className="w-20 px-2 py-1.5 text-xs font-mono border border-amber-300 rounded-lg bg-white text-right"
+                        />
+                        <span className="text-[11px] text-zinc-600">Taxa %</span>
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        max={selectedOrder.remainingAmount}
+                        value={receiveAmountInput}
+                        onChange={(e) => setReceiveAmountInput(e.target.value)}
+                        placeholder="Valor recebido (R$)"
+                        className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-amber-300 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        disabled={updatingOrder || Number(receiveAmountInput || 0) <= 0}
+                        onClick={() =>
+                          applyOrderUpdate(
+                            selectedOrder.status,
+                            undefined,
+                            Number(receiveAmountInput || 0),
+                            undefined,
+                            true
+                          )
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 text-amber-400" />
+                        Lançar Recebimento
+                      </button>
+                    </div>
+                    {receivePaymentMethodInput === 'Pix' && Number(receiveAmountInput || 0) > 0 && (
+                      <p className="text-[11px] text-emerald-700 font-medium">
+                        Este recebimento via Pix somará +{formatBRL(Number(receiveAmountInput || 0))} automaticamente no Valor em Conta.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1140,7 +1586,19 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 </label>
                 <select
                   value={paymentMethodInput}
-                  onChange={(e) => setPaymentMethodInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPaymentMethodInput(val);
+                    if (
+                      val === MIXED_PAYMENT_OPTION &&
+                      editSplits.every((s) => parseSplitAmountNumber(s.amount) === 0)
+                    ) {
+                      setEditSplits([
+                        createSplitDraft('Dinheiro', ''),
+                        createSplitDraft('Pix', editGrossTotal.toFixed(2)),
+                      ]);
+                    }
+                  }}
                   className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
                 >
                   <option value="Pix">Pix</option>
@@ -1148,9 +1606,169 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                   <option value="Cartão de Débito">Cartão de Débito</option>
                   <option value="Dinheiro">Dinheiro</option>
                   <option value="Crediário">Crediário</option>
+                  <option value={MIXED_PAYMENT_OPTION}>Pagamento Misto (2+ formas)</option>
                 </select>
               </div>
             </div>
+
+            {paymentMethodInput === MIXED_PAYMENT_OPTION && (
+              <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-900">
+                      Divisão do Pagamento (Total da venda: {formatBRL(editGrossTotal)})
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      Especifique quanto o cliente pagou em cada forma (ex: Dinheiro + Pix).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditSplits((prev) => [...prev, createSplitDraft('Cartão de Débito', '')])
+                    }
+                    className="text-xs font-semibold text-zinc-900 hover:underline cursor-pointer"
+                  >
+                    + Adicionar forma
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {editSplits.map((sp, idx) => (
+                    <div key={idx} className="space-y-1.5">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                        <select
+                          value={sp.method}
+                          onChange={(e) =>
+                            setEditSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, method: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="flex-1 min-w-[150px] px-2.5 py-2 text-xs border border-zinc-200 rounded-lg bg-white"
+                        >
+                          {SPLIT_METHOD_CHOICES.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={sp.amount}
+                          onChange={(e) =>
+                            setEditSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, amount: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="R$ 0,00"
+                          className="w-28 px-2.5 py-2 text-xs font-mono border border-zinc-200 rounded-lg bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const othersSum = editSplits.reduce(
+                              (sum, row, i) => (i === idx ? sum : sum + parseSplitAmountNumber(row.amount)),
+                              0
+                            );
+                            const rem = Math.max(0, Number((editGrossTotal - othersSum).toFixed(2)));
+                            setEditSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, amount: rem.toFixed(2) } : row
+                              )
+                            );
+                          }}
+                          className="px-2.5 py-2 text-[11px] font-medium rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 cursor-pointer shrink-0"
+                        >
+                          Completar restante
+                        </button>
+                        {editSplits.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditSplits((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {sp.method === 'Cartão de Crédito' && (
+                        <div className="flex flex-wrap items-center gap-2 pl-1 text-[11px]">
+                          <select
+                            value={sp.cardInstallments}
+                            onChange={(e) => {
+                              const inst = Number(e.target.value);
+                              setEditSplits((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        cardInstallments: inst,
+                                        cardFeeInput: (
+                                          CREDIT_CARD_INSTALLMENT_RATES[inst] ??
+                                          CREDIT_CARD_INSTALLMENT_RATES[1]
+                                        )
+                                          .toFixed(2)
+                                          .replace('.', ','),
+                                      }
+                                    : row
+                                )
+                              );
+                            }}
+                            className="px-2 py-1 font-mono border border-zinc-200 rounded bg-white"
+                          >
+                            {INSTALLMENT_OPTIONS.map((inst) => (
+                              <option key={inst} value={inst}>
+                                {inst}x ({CREDIT_CARD_INSTALLMENT_RATES[inst].toFixed(2).replace('.', ',')}%)
+                              </option>
+                            ))}
+                          </select>
+                          <span className="text-zinc-500">Taxa %:</span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={sp.cardFeeInput}
+                            onChange={(e) =>
+                              setEditSplits((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, cardFeeInput: e.target.value } : row
+                                )
+                              )
+                            }
+                            className="w-16 px-2 py-1 font-mono border border-zinc-200 rounded bg-white text-right"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {editSplitsResolved && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 text-[11px]">
+                    <span
+                      className={`font-mono font-semibold ${
+                        Math.abs(editSplitsResolved.totalGrossPaid - editGrossTotal) <= 0.05
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      Soma: {formatBRL(editSplitsResolved.totalGrossPaid)} / {formatBRL(editGrossTotal)}
+                      {editSplitsResolved.totalCardFee > 0 &&
+                        ` · Líq: ${formatBRL(editSplitsResolved.totalNetPaid)}`}
+                    </span>
+                    {editSplitsResolved.pixPaidAmount > 0 && (
+                      <span className="text-emerald-700 font-medium">
+                        Parte em Pix ({formatBRL(editSplitsResolved.pixPaidAmount)}) atualiza o Valor em Conta.
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {paymentMethodInput === 'Cartão de Crédito' && (
               <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-3">
@@ -1381,7 +1999,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                       className="p-3 rounded-lg bg-zinc-50 border border-zinc-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
                     >
                       <div>
-                        <p className="font-medium text-zinc-900">{h.note}</p>
+                        <p className="font-medium text-zinc-900">{stripPixAutoMarker(h.note)}</p>
                         <p className="text-zinc-500">Por {h.changedByEmail}</p>
                       </div>
                       <span className="font-mono text-[11px] text-zinc-500 shrink-0">
@@ -1662,16 +2280,201 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
               </label>
               <select
                 value={newPaymentMethod}
-                onChange={(e) => setNewPaymentMethod(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNewPaymentMethod(val);
+                  if (
+                    val === MIXED_PAYMENT_OPTION &&
+                    newSplits.every((s) => parseSplitAmountNumber(s.amount) === 0)
+                  ) {
+                    setNewSplits([
+                      createSplitDraft('Dinheiro', ''),
+                      createSplitDraft('Pix', ''),
+                    ]);
+                  }
+                }}
                 className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
               >
                 <option value="Pix">Pix</option>
+                <option value="Dinheiro">Dinheiro</option>
                 <option value="Cartão de Crédito">Cartão de Crédito</option>
                 <option value="Cartão de Débito">Cartão de Débito</option>
-                <option value="Dinheiro">Dinheiro</option>
+                <option value={MIXED_PAYMENT_OPTION}>Pagamento Misto (2+ formas)</option>
               </select>
             </div>
           </div>
+
+          {newPaymentMethod === 'Pix' && newOrderGrossTotal > 0 && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200/80 text-[11px] text-emerald-800">
+              {confirmPaymentNow
+                ? `Pagamento via Pix: +${formatBRL(newOrderGrossTotal)} será somado automaticamente ao Valor em Conta (Pix).`
+                : Number(newPaidAmount || 0) > 0
+                  ? `Entrada via Pix: +${formatBRL(Math.min(newOrderGrossTotal, Number(newPaidAmount || 0)))} será somado automaticamente ao Valor em Conta (Pix).`
+                  : 'Quando o pagamento em Pix for confirmado, o Valor em Conta será atualizado automaticamente.'}
+            </div>
+          )}
+
+          {newPaymentMethod === MIXED_PAYMENT_OPTION && (
+            <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-zinc-900">
+                    Dividir Pagamento (ex: Dinheiro + Pix)
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    Informe quanto o cliente pagou em cada forma. O valor no Pix atualiza o saldo em conta automaticamente.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNewSplits((prev) => [...prev, createSplitDraft('Cartão de Débito', '')])
+                  }
+                  className="text-xs font-semibold text-zinc-900 hover:underline cursor-pointer"
+                >
+                  + Adicionar forma
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {newSplits.map((sp, idx) => (
+                  <div key={idx} className="space-y-1.5">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                      <select
+                        value={sp.method}
+                        onChange={(e) =>
+                          setNewSplits((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, method: e.target.value } : row
+                            )
+                          )
+                        }
+                        className="flex-1 min-w-[150px] px-2.5 py-2 text-xs border border-zinc-200 rounded-lg bg-white"
+                      >
+                        {SPLIT_METHOD_CHOICES.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={sp.amount}
+                        onChange={(e) =>
+                          setNewSplits((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, amount: e.target.value } : row
+                            )
+                          )
+                        }
+                        placeholder="Ex: 70,00"
+                        className="w-28 px-2.5 py-2 text-xs font-mono border border-zinc-200 rounded-lg bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const othersSum = newSplits.reduce(
+                            (sum, row, i) => (i === idx ? sum : sum + parseSplitAmountNumber(row.amount)),
+                            0
+                          );
+                          const rem = Math.max(0, Number((newOrderGrossTotal - othersSum).toFixed(2)));
+                          setNewSplits((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, amount: rem.toFixed(2) } : row
+                            )
+                          );
+                        }}
+                        className="px-2.5 py-2 text-[11px] font-medium rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 cursor-pointer shrink-0"
+                      >
+                        Completar restante
+                      </button>
+                      {newSplits.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewSplits((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {sp.method === 'Cartão de Crédito' && (
+                      <div className="flex flex-wrap items-center gap-2 pl-1 text-[11px]">
+                        <select
+                          value={sp.cardInstallments}
+                          onChange={(e) => {
+                            const inst = Number(e.target.value);
+                            setNewSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? {
+                                      ...row,
+                                      cardInstallments: inst,
+                                      cardFeeInput: (
+                                        CREDIT_CARD_INSTALLMENT_RATES[inst] ??
+                                        CREDIT_CARD_INSTALLMENT_RATES[1]
+                                      )
+                                        .toFixed(2)
+                                        .replace('.', ','),
+                                    }
+                                  : row
+                              )
+                            );
+                          }}
+                          className="px-2 py-1 font-mono border border-zinc-200 rounded bg-white"
+                        >
+                          {INSTALLMENT_OPTIONS.map((inst) => (
+                            <option key={inst} value={inst}>
+                              {inst}x ({CREDIT_CARD_INSTALLMENT_RATES[inst].toFixed(2).replace('.', ',')}%)
+                            </option>
+                          ))}
+                        </select>
+                        <span className="text-zinc-500">Taxa %:</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={sp.cardFeeInput}
+                          onChange={(e) =>
+                            setNewSplits((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, cardFeeInput: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="w-16 px-2 py-1 font-mono border border-zinc-200 rounded bg-white text-right"
+                        />
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {newSplitsResolved && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 text-[11px]">
+                  <span
+                    className={`font-mono font-semibold ${
+                      Math.abs(newSplitsResolved.totalGrossPaid - newOrderGrossTotal) <= 0.05
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    Soma informada: {formatBRL(newSplitsResolved.totalGrossPaid)} / {formatBRL(newOrderGrossTotal)}
+                    {newSplitsResolved.totalCardFee > 0 &&
+                      ` · Líq: ${formatBRL(newSplitsResolved.totalNetPaid)}`}
+                  </span>
+                  {newSplitsResolved.pixPaidAmount > 0 && (
+                    <span className="text-emerald-700 font-medium">
+                      +{formatBRL(newSplitsResolved.pixPaidAmount)} irá para Valor em Conta (Pix)
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {newPaymentMethod === 'Cartão de Crédito' && (
             <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-3">
@@ -1778,7 +2581,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
               Pagamento integral confirmado (baixa automática de estoque e receita agora)
             </label>
 
-            {!confirmPaymentNow && (
+            {!confirmPaymentNow && newPaymentMethod !== MIXED_PAYMENT_OPTION && (
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-zinc-700">
                   Entrada / Valor já pago (R$) — deixe 0 se totalmente fiado
@@ -1794,6 +2597,12 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 />
               </div>
             )}
+
+            {!confirmPaymentNow && newPaymentMethod === MIXED_PAYMENT_OPTION && newSplitsResolved && (
+              <p className="text-[11px] text-amber-800 font-medium">
+                Entrada parcial informada nas formas acima: {formatBRL(newSplitsResolved.totalGrossPaid)} · Saldo a receber: {formatBRL(Math.max(0, newOrderGrossTotal - newSplitsResolved.totalGrossPaid))}
+              </p>
+            )}
           </div>
 
           <div className="pt-4 border-t border-zinc-200 flex items-center justify-between gap-4">
@@ -1801,12 +2610,16 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
               <span className="text-xs text-zinc-500">
                 {newCardBreakdown && newCardBreakdown.grossAmount > 0
                   ? `Total venda: ${formatBRL(newOrderGrossTotal)} · Líquido em conta (${newCardBreakdown.installments}x)`
-                  : 'Total final'}
+                  : newSplitsResolved && newSplitsResolved.totalCardFee > 0
+                    ? `Total venda: ${formatBRL(newOrderGrossTotal)} · Líquido após taxas`
+                    : 'Total final'}
               </span>
               <p className="text-lg font-semibold font-mono tabular-nums text-zinc-950">
                 {newCardBreakdown && newCardBreakdown.grossAmount > 0
                   ? formatBRL(newCardBreakdown.netReceived)
-                  : formatBRL(newOrderGrossTotal)}
+                  : newSplitsResolved && newSplitsResolved.totalCardFee > 0
+                    ? formatBRL(newSplitsResolved.totalNetPaid)
+                    : formatBRL(newOrderGrossTotal)}
               </p>
             </div>
             <button

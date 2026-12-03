@@ -29,6 +29,7 @@ import { formatBRL, formatDateTimeBR } from '../../utils/format.ts';
 const MOVEMENT_LABELS: Record<string, string> = {
   entrada: 'Entrada Manual',
   saida: 'Saída Manual',
+  esgotado: 'Marcado como Esgotado',
   venda_confirmada: 'Baixa por Venda',
   estorno: 'Estorno de Cancelamento',
 };
@@ -70,9 +71,10 @@ export function StockView() {
   // Movement modal
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [productId, setProductId] = useState<number>(0);
-  const [type, setType] = useState<'entrada' | 'saida'>('entrada');
+  const [type, setType] = useState<'entrada' | 'saida' | 'esgotar'>('entrada');
   const [quantity, setQuantity] = useState('1');
   const [reason, setReason] = useState('');
+  const [markAsSold, setMarkAsSold] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -137,11 +139,16 @@ export function StockView() {
     try {
       const res = await apiFetch<{
         importedFromSupabase: number;
+        supabaseOutOfStockSynced?: number;
         products: ProductRecord[];
       }>('/api/admin/products/sync-catalog', { method: 'POST' });
       setProducts(res.products);
+      const outSyncNote =
+        res.supabaseOutOfStockSynced && res.supabaseOutOfStockSynced > 0
+          ? ` · ${res.supabaseOutOfStockSynced} marcado(s) como Esgotado na vitrine.`
+          : '';
       setSyncMessage(
-        `${res.importedFromSupabase} peças da vitrine Supabase sincronizadas no estoque.`
+        `${res.importedFromSupabase} peças da vitrine Supabase sincronizadas no estoque${outSyncNote}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao sincronizar catálogo.');
@@ -150,23 +157,45 @@ export function StockView() {
     }
   };
 
+  const selectedAdjustProduct = useMemo(
+    () => products.find((p) => p.id === productId) || null,
+    [products, productId]
+  );
+
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setSyncMessage(null);
     setSubmitting(true);
     try {
-      await apiFetch('/api/admin/stock/adjust', {
+      const res = await apiFetch<{
+        product: ProductRecord;
+        vitrineSynced?: boolean;
+      }>('/api/admin/stock/adjust', {
         method: 'POST',
         body: JSON.stringify({
           productId,
           type,
-          quantity: Number(quantity),
+          quantity: type === 'esgotar' ? selectedAdjustProduct?.stockQty ?? 0 : Number(quantity),
           reason,
+          markAsSold: type === 'esgotar' ? markAsSold : undefined,
         }),
       });
       setAdjustOpen(false);
       setReason('');
       setQuantity('1');
+      setMarkAsSold(true);
+      if (type === 'esgotar') {
+        setSyncMessage(
+          res.vitrineSynced
+            ? `"${res.product.name}" colocado como Esgotado e atualizado automaticamente na Vitrine.`
+            : `"${res.product.name}" colocado como Esgotado (0 un.) no estoque.`
+        );
+      } else if (res.vitrineSynced) {
+        setSyncMessage(
+          `Estoque de "${res.product.name}" atualizado para ${res.product.stockQty} un. (Vitrine sincronizada automaticamente).`
+        );
+      }
       await loadData();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Erro ao registrar movimentação.');
@@ -821,6 +850,7 @@ export function StockView() {
           ) : (
             movements.map((m) => {
               const isAdd = m.type === 'entrada' || m.type === 'estorno';
+              const isOut = m.type === 'esgotado';
               return (
                 <div key={`mob-mov-${m.id}`} className="p-3.5 space-y-1">
                   <div className="flex items-start justify-between gap-2">
@@ -828,11 +858,19 @@ export function StockView() {
                       {m.productName}
                     </span>
                     <span className="text-xs font-mono tabular-nums font-semibold shrink-0">
-                      {isAdd ? `+${m.quantity}` : `-${m.quantity}`}
+                      {isAdd ? `+${m.quantity}` : isOut && m.quantity === 0 ? '0 un.' : `-${m.quantity}`}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className={isAdd ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                    <span
+                      className={
+                        isAdd
+                          ? 'text-emerald-700 font-medium'
+                          : isOut
+                            ? 'text-red-700 font-medium'
+                            : 'text-amber-700 font-medium'
+                      }
+                    >
                       {MOVEMENT_LABELS[m.type] || m.type}
                     </span>
                     <span className="font-mono text-zinc-500 tabular-nums">
@@ -872,6 +910,7 @@ export function StockView() {
               ) : (
                 movements.map((m) => {
                   const isAdd = m.type === 'entrada' || m.type === 'estorno';
+                  const isOut = m.type === 'esgotado';
                   return (
                     <tr key={m.id} className="hover:bg-zinc-50">
                       <td className="py-3 px-6 font-mono text-xs text-zinc-500 tabular-nums">
@@ -879,12 +918,20 @@ export function StockView() {
                       </td>
                       <td className="py-3 px-4 font-medium text-zinc-950">{m.productName}</td>
                       <td className="py-3 px-4 text-xs font-medium">
-                        <span className={isAdd ? 'text-emerald-700' : 'text-amber-700'}>
+                        <span
+                          className={
+                            isAdd
+                              ? 'text-emerald-700'
+                              : isOut
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }
+                        >
                           {MOVEMENT_LABELS[m.type] || m.type}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                        {isAdd ? `+${m.quantity}` : `-${m.quantity}`}
+                        {isAdd ? `+${m.quantity}` : isOut && m.quantity === 0 ? '0 un.' : `-${m.quantity}`}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-xs text-zinc-600 tabular-nums">
                         {m.previousStock} → {m.newStock}
@@ -1381,39 +1428,89 @@ export function StockView() {
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1">
               <label className="block text-xs font-medium text-zinc-700">Tipo</label>
               <select
                 value={type}
-                onChange={(e) => setType(e.target.value as 'entrada' | 'saida')}
+                onChange={(e) => {
+                  const nextType = e.target.value as 'entrada' | 'saida' | 'esgotar';
+                  setType(nextType);
+                  if (nextType === 'esgotar' && !reason.trim()) {
+                    setReason('Marcado como esgotado (peça já vendida)');
+                  }
+                }}
                 className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
               >
                 <option value="entrada">Entrada (+)</option>
                 <option value="saida">Saída (-)</option>
+                <option value="esgotar">Colocar como Esgotado (0 un.)</option>
               </select>
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-zinc-700">Quantidade</label>
-              <input
-                type="number"
-                min="1"
-                required
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-              />
+              <label className="block text-xs font-medium text-zinc-700">
+                {type === 'esgotar' ? 'Unidades a zerar' : 'Quantidade'}
+              </label>
+              {type === 'esgotar' ? (
+                <div className="w-full px-3 py-2 text-sm font-mono border border-red-200 bg-red-50/70 text-red-800 rounded-lg">
+                  {selectedAdjustProduct?.stockQty ?? 0} → 0 un.
+                </div>
+              ) : (
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
+                />
+              )}
             </div>
           </div>
 
+          {type === 'esgotar' && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200/80 space-y-2 text-xs text-red-900">
+              <p className="font-medium leading-snug">
+                O estoque será zerado e, se este produto estiver na Vitrine, ela será atualizada automaticamente para <strong>Esgotado</strong>.
+              </p>
+              <label className="flex items-center gap-2 text-[11px] font-medium text-zinc-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={markAsSold}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setMarkAsSold(checked);
+                    if (
+                      reason === 'Marcado como esgotado (peça já vendida)' ||
+                      reason === 'Marcado como esgotado manualmente'
+                    ) {
+                      setReason(
+                        checked
+                          ? 'Marcado como esgotado (peça já vendida)'
+                          : 'Marcado como esgotado manualmente'
+                      );
+                    }
+                  }}
+                />
+                Contabilizar unidades restantes como já vendidas
+              </label>
+            </div>
+          )}
+
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-zinc-700">Motivo *</label>
+            <label className="block text-xs font-medium text-zinc-700">
+              Motivo {type === 'esgotar' ? '(opcional)' : '*'}
+            </label>
             <input
               type="text"
-              required
+              required={type !== 'esgotar'}
               value={reason}
               onChange={(e) => setReason(e.target.value)}
-              placeholder="Ex: Reposição de fornecedor / Ajuste de inventário"
+              placeholder={
+                type === 'esgotar'
+                  ? 'Ex: Já vendido anteriormente / Sincronizar vitrine'
+                  : 'Ex: Reposição de fornecedor / Ajuste de inventário'
+              }
               className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg"
             />
           </div>
@@ -1421,9 +1518,17 @@ export function StockView() {
           <button
             type="submit"
             disabled={submitting}
-            className="w-full py-2.5 px-4 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
+            className={`w-full py-2.5 px-4 rounded-lg text-white text-xs font-semibold cursor-pointer disabled:opacity-60 ${
+              type === 'esgotar'
+                ? 'bg-red-700 hover:bg-red-800'
+                : 'bg-zinc-950 hover:bg-zinc-800'
+            }`}
           >
-            {submitting ? 'Registrando...' : 'Confirmar Movimentação'}
+            {submitting
+              ? 'Registrando...'
+              : type === 'esgotar'
+                ? 'Confirmar e Marcar como Esgotado'
+                : 'Confirmar Movimentação'}
           </button>
         </form>
       </ModalTransition>

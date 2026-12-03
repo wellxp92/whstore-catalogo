@@ -585,6 +585,223 @@ interface SupabaseRawProduct {
 const SUPABASE_REST_URL = 'https://mtgthmajyipmyufvnjag.supabase.co/rest/v1';
 const SUPABASE_REST_KEY = 'sb_publishable_mfyL4T2qtgt3TQKo2P51yQ_g-s3SfIE';
 
+function resolveSupabaseRestKey(explicitKey?: string): string {
+  return (explicitKey || '').trim() || SUPABASE_REST_KEY;
+}
+
+export interface SupabaseStockUpdateInput {
+  sku?: string | null;
+  name?: string | null;
+  inCatalog?: boolean;
+  stockQty: number;
+}
+
+function normalizeProductNameKey(name: string | null | undefined): string {
+  return (name || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+export async function syncProductsStockToSupabase(
+  updates: SupabaseStockUpdateInput[],
+  supabaseApiKey?: string
+): Promise<{ updated: number; skipped: number }> {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return { updated: 0, skipped: 0 };
+  }
+
+  const key = resolveSupabaseRestKey(supabaseApiKey);
+  const deduped = new Map<string, SupabaseStockUpdateInput>();
+  for (const item of updates) {
+    const skuKey = (item.sku || '').trim();
+    const mapKey = skuKey || normalizeProductNameKey(item.name);
+    if (!mapKey) continue;
+    deduped.set(mapKey, item);
+  }
+
+  const items = Array.from(deduped.values());
+  const needsNameLookup = items.some(
+    (it) => !(it.sku || '').trim().startsWith('prod-') && Boolean(it.inCatalog)
+  );
+
+  let sbIdByName: Map<string, string> | null = null;
+  if (needsNameLookup) {
+    const sbAll = await fetchAllSupabaseProductsServer();
+    sbIdByName = new Map();
+    for (const sb of sbAll) {
+      const norm = normalizeProductNameKey(sb.name);
+      if (norm && !sbIdByName.has(norm)) {
+        sbIdByName.set(norm, sb.id);
+      }
+    }
+  }
+
+  let updated = 0;
+  let skipped = 0;
+
+  for (const item of items) {
+    const sku = (item.sku || '').trim();
+    let targetId = sku.startsWith('prod-') ? sku : '';
+    if (!targetId && item.inCatalog && sbIdByName) {
+      targetId = sbIdByName.get(normalizeProductNameKey(item.name)) || '';
+    }
+    if (!targetId) {
+      skipped += 1;
+      continue;
+    }
+
+    const inStock = Number(item.stockQty || 0) > 0;
+    try {
+      const resp = await fetch(
+        `${SUPABASE_REST_URL}/products?id=eq.${encodeURIComponent(targetId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({
+            in_stock: inStock,
+            updated_at: new Date().toISOString(),
+          }),
+        }
+      );
+      if (resp.ok) {
+        updated += 1;
+      } else {
+        const errText = await resp.text().catch(() => '');
+        console.warn(
+          `[SyncSupabase] PATCH in_stock=${inStock} falhou para ${targetId} (${resp.status}): ${errText}`
+        );
+        skipped += 1;
+      }
+    } catch (err) {
+      console.warn(`[SyncSupabase] Erro ao atualizar in_stock para ${targetId}:`, err);
+      skipped += 1;
+    }
+  }
+
+  return { updated, skipped };
+}
+
+export async function importMissingSupabaseProducts(
+  supabaseApiKey?: string
+): Promise<{ imported: number; pushedOutOfStock: number }> {
+  const sbProducts = await fetchAllSupabaseProductsServer();
+  if (sbProducts.length === 0) {
+    return { imported: 0, pushedOutOfStock: 0 };
+  }
+
+  const existingRows = await db
+    .select({
+      sku: products.sku,
+      stockQty: products.stockQty,
+      inCatalog: products.inCatalog,
+    })
+    .from(products);
+
+  const existingBySku = new Map(existingRows.map((r) => [r.sku, r]));
+  const pdfByName = new Map(
+    PDF_STOCK_ROWS.map((row) => [row.name.trim().toLowerCase(), row])
+  );
+
+  let imported = 0;
+  const toMarkOutInSupabase: SupabaseStockUpdateInput[] = [];
+
+  for (const sb of sbProducts) {
+    const existing = existingBySku.get(sb.id);
+    if (existing) {
+      if (existing.stockQty <= 0 && sb.in_stock !== false) {
+        toMarkOutInSupabase.push({
+          sku: sb.id,
+          name: sb.name,
+          inCatalog: true,
+          stockQty: 0,
+        });
+      }
+      continue;
+    }
+
+    const mappedPdfName = SUPABASE_TO_PDF_NAME[sb.id];
+    const pdfMatch =
+      (mappedPdfName ? pdfByName.get(mappedPdfName.trim().toLowerCase()) : undefined) ||
+      pdfByName.get(sb.name.trim().toLowerCase());
+
+    const sortedImgs = [...(sb.product_images || [])].sort(
+      (a, b) => a.display_order - b.display_order
+    );
+    const coverImg =
+      sortedImgs.find((i) => i.is_cover)?.image_url ||
+      sortedImgs[0]?.image_url ||
+      '/src/assets/images/product_prata_925_1795140075389.jpg';
+    const extraImgs = sortedImgs.map((i) => i.image_url).filter(Boolean);
+
+    const salePrice = Number(sb.price || pdfMatch?.salePrice || 0);
+    const costPrice = pdfMatch ? pdfMatch.costPrice : Number((salePrice * 0.45).toFixed(2));
+    const suggestedPrice = pdfMatch ? pdfMatch.suggestedPrice : salePrice;
+    const unitProfit = pdfMatch
+      ? pdfMatch.unitProfit
+      : Number((salePrice - costPrice).toFixed(2));
+    const stockQty = sb.in_stock !== false ? 1 : 0;
+
+    const [inserted] = await db
+      .insert(products)
+      .values({
+        sku: sb.id,
+        name: sb.name.trim(),
+        description: (sb.description || '').trim(),
+        category: sb.category_name.trim(),
+        stockCategory: pdfMatch ? pdfMatch.stockCategory : sb.category_name.trim(),
+        warrantyCode: pdfMatch ? pdfMatch.warrantyCode : '',
+        imageUrl: coverImg,
+        extraImages: JSON.stringify(extraImgs),
+        videoUrl: sb.video_url || '',
+        installmentsText: sb.installments || '',
+        costPrice: costPrice.toFixed(2),
+        suggestedPrice: suggestedPrice.toFixed(2),
+        salePrice: salePrice.toFixed(2),
+        unitProfit: unitProfit.toFixed(2),
+        purchasedQty: stockQty,
+        soldQty: 0,
+        stockQty,
+        minStock: 1,
+        inCatalog: true,
+        active: stockQty > 0,
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (inserted) {
+      imported += 1;
+      if (stockQty > 0) {
+        await db.insert(stockMovements).values({
+          productId: inserted.id,
+          productName: inserted.name,
+          type: 'entrada',
+          quantity: stockQty,
+          previousStock: 0,
+          newStock: stockQty,
+          reason: 'Importação automática de novo item da Vitrine Supabase',
+          createdByEmail: 'sistema@whstore.com.br',
+        });
+      }
+    }
+  }
+
+  let pushedOutOfStock = 0;
+  if (toMarkOutInSupabase.length > 0) {
+    const syncRes = await syncProductsStockToSupabase(toMarkOutInSupabase, supabaseApiKey);
+    pushedOutOfStock = syncRes.updated;
+  }
+
+  return { imported, pushedOutOfStock };
+}
+
 export async function fetchAllSupabaseProductsServer(): Promise<SupabaseRawProduct[]> {
   try {
     const resp = await fetch(
@@ -616,16 +833,18 @@ function slugSku(name: string, index: number): string {
   return `PDF-${String(index + 1).padStart(3, '0')}-${normalized}`;
 }
 
-export async function syncCatalogAndPdfProducts(): Promise<{
+export async function syncCatalogAndPdfProducts(supabaseApiKey?: string): Promise<{
   catalogSynced: number;
   pdfOnlySynced: number;
   totalProducts: number;
+  supabaseOutOfStockSynced: number;
 }> {
   const sbProducts = await fetchAllSupabaseProductsServer();
   const pdfByName = new Map(
     PDF_STOCK_ROWS.map((row) => [row.name.trim().toLowerCase(), row])
   );
   const matchedPdfNames = new Set<string>();
+  const outOfStockUpdatesForSupabase: SupabaseStockUpdateInput[] = [];
 
   // Remove old placeholder products if unreferenced
   const oldPlaceholderSkus = [
@@ -716,6 +935,16 @@ export async function syncCatalogAndPdfProducts(): Promise<{
       .limit(1);
 
     if (existing) {
+      const shouldPushOutOfStock = existing.stockQty <= 0 && sb.in_stock !== false;
+      if (shouldPushOutOfStock) {
+        outOfStockUpdatesForSupabase.push({
+          sku: sb.id,
+          name: sb.name,
+          inCatalog: true,
+          stockQty: 0,
+        });
+      }
+
       await db
         .update(products)
         .set({
@@ -733,7 +962,7 @@ export async function syncCatalogAndPdfProducts(): Promise<{
           suggestedPrice: suggestedPrice.toFixed(2),
           unitProfit: unitProfit.toFixed(2),
           inCatalog: true,
-          active: sb.in_stock !== false,
+          active: existing.stockQty > 0 && sb.in_stock !== false,
           updatedAt: new Date(),
         })
         .where(eq(products.id, existing.id));
@@ -844,11 +1073,25 @@ export async function syncCatalogAndPdfProducts(): Promise<{
     }
   }
 
+  let supabaseOutOfStockSynced = 0;
+  if (outOfStockUpdatesForSupabase.length > 0) {
+    const pushRes = await syncProductsStockToSupabase(
+      outOfStockUpdatesForSupabase,
+      supabaseApiKey
+    );
+    supabaseOutOfStockSynced = pushRes.updated;
+  }
+
   const [{ total }] = await db
     .select({ total: sql<number>`count(*)::int` })
     .from(products);
 
-  return { catalogSynced, pdfOnlySynced, totalProducts: Number(total || 0) };
+  return {
+    catalogSynced,
+    pdfOnlySynced,
+    totalProducts: Number(total || 0),
+    supabaseOutOfStockSynced,
+  };
 }
 
 export async function importPdfCommercialDataIfNeeded() {

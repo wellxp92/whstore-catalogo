@@ -102,7 +102,7 @@ export interface StockMovementRecord {
   id: number;
   productId: number;
   productName: string;
-  type: 'entrada' | 'saida' | 'venda_confirmada' | 'estorno';
+  type: 'entrada' | 'saida' | 'esgotado' | 'venda_confirmada' | 'estorno';
   quantity: number;
   previousStock: number;
   newStock: number;

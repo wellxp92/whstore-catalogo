@@ -231,6 +231,14 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
     return () => window.removeEventListener('popstate', onPopState);
   }, [products, applyProductDeepLink]);
 
+  useEffect(() => {
+    if (!quickViewProduct) return;
+    const latest = products.find((p) => p.id === quickViewProduct.id);
+    if (latest && latest !== quickViewProduct) {
+      setQuickViewProduct(latest);
+    }
+  }, [products, quickViewProduct]);
+
   const categories = useMemo(() => {
     const set = new Set<string>();
     products.forEach((p) => {

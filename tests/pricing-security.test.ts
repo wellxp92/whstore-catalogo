@@ -8,11 +8,15 @@ import {
   calculateSuggestedPrice,
   formatCreditCardMethod,
   formatInstallmentsPeriod,
+  formatMixedPaymentMethod,
   getDefaultCreditFirstBillMonth,
+  isPixPaymentMethod,
   normalizeCardFeePercent,
   parseCardFeePercent,
   parseCardInstallments,
+  parseFormattedPaymentSplits,
   resolveInvestmentInstallments,
+  resolveOrderPaymentSplits,
 } from '../src/lib/pricing.ts';
 import { PDF_INVESTMENTS, PDF_MONTHLY_INSTALLMENTS } from '../src/db/importRealData.ts';
 import {
@@ -327,3 +331,75 @@ test('buildSupabaseProductImageRows generates valid RFC-4122 UUID v4 IDs instead
   assert.equal(rows[1].display_order, 1);
 });
 
+test('isPixPaymentMethod accurately distinguishes pure Pix from mixed or non-Pix labels', () => {
+  assert.equal(isPixPaymentMethod('Pix'), true);
+  assert.equal(isPixPaymentMethod('  pix  '), true);
+  assert.equal(isPixPaymentMethod('Pix (R$ 110,00)'), true);
+  assert.equal(isPixPaymentMethod('Dinheiro'), false);
+  assert.equal(isPixPaymentMethod('Cartão de Crédito (2x)'), false);
+  assert.equal(isPixPaymentMethod('Dinheiro (R$ 70,00) + Pix (R$ 110,00)'), false);
+});
+
+test('resolveOrderPaymentSplits handles Dinheiro + Pix split and computes exact Pix credit', () => {
+  const resolved = resolveOrderPaymentSplits({
+    grossPaid: 180,
+    paymentSplits: [
+      { method: 'Dinheiro', amount: 70 },
+      { method: 'Pix', amount: 110 },
+    ],
+  });
+
+  assert.equal(resolved.formattedMethod, 'Dinheiro (R$ 70,00) + Pix (R$ 110,00)');
+  assert.equal(resolved.totalGrossPaid, 180);
+  assert.equal(resolved.totalNetPaid, 180);
+  assert.equal(resolved.totalCardFee, 0);
+  assert.equal(resolved.pixPaidAmount, 110);
+  assert.equal(resolved.splits.length, 2);
+  assert.equal(resolved.splits[0].isPix, false);
+  assert.equal(resolved.splits[1].isPix, true);
+
+  // Round-trip parse of formatted string preserves splits and Pix total
+  const parsed = parseFormattedPaymentSplits(resolved.formattedMethod);
+  assert.deepEqual(parsed, [
+    { method: 'Dinheiro', amount: 70 },
+    { method: 'Pix', amount: 110 },
+  ]);
+
+  const reResolved = resolveOrderPaymentSplits({
+    grossPaid: 180,
+    paymentMethod: resolved.formattedMethod,
+  });
+  assert.equal(reResolved.pixPaidAmount, 110);
+  assert.equal(reResolved.totalGrossPaid, 180);
+});
+
+test('resolveOrderPaymentSplits calculates card fee only on card portion when split with Pix', () => {
+  const resolved = resolveOrderPaymentSplits({
+    grossPaid: 300,
+    paymentSplits: [
+      { method: 'Cartão de Crédito', amount: 200, cardInstallments: 2 },
+      { method: 'Pix', amount: 100 },
+    ],
+  });
+
+  // 200 in 2x (5.11% fee = 10.22 -> net 189.78) + 100 Pix (0 fee -> net 100.00)
+  assert.equal(resolved.formattedMethod, 'Cartão de Crédito (2x) (R$ 200,00) + Pix (R$ 100,00)');
+  assert.equal(resolved.totalGrossPaid, 300);
+  assert.equal(resolved.totalCardFee, 10.22);
+  assert.equal(resolved.totalNetPaid, 289.78);
+  assert.equal(resolved.pixPaidAmount, 100);
+
+  const formattedSingle = formatMixedPaymentMethod([
+    {
+      method: 'Pix',
+      grossAmount: 150,
+      netAmount: 150,
+      feeAmount: 0,
+      feePercent: 0,
+      installments: 1,
+      isPix: true,
+      isCreditCard: false,
+    },
+  ]);
+  assert.equal(formattedSingle, 'Pix');
+});

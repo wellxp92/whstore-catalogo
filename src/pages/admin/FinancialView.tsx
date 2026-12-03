@@ -74,10 +74,12 @@ export function FinancialView() {
   const [modalOpen, setModalOpen] = useState(false);
   const [type, setType] = useState<'despesa' | 'receita' | 'a_receber'>('despesa');
   const [category, setCategory] = useState('Embalagens');
+  const [paymentMethod, setPaymentMethod] = useState('Pix');
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [dueDate, setDueDate] = useState(new Date().toISOString().slice(0, 10));
   const [saving, setSaving] = useState(false);
+  const [balanceNotice, setBalanceNotice] = useState<string | null>(null);
 
   // New Investment Modal
   const [invModalOpen, setInvModalOpen] = useState(false);
@@ -186,12 +188,17 @@ export function FinancialView() {
   const handleCreateEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setBalanceNotice(null);
     try {
-      await apiFetch('/api/admin/financial', {
+      const res = await apiFetch<{
+        entry: FinancialEntryRecord;
+        bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+      }>('/api/admin/financial', {
         method: 'POST',
         body: JSON.stringify({
           type,
           category,
+          paymentMethod,
           description,
           amount: Number(amount),
           dueDate,
@@ -200,6 +207,12 @@ export function FinancialView() {
       setModalOpen(false);
       setDescription('');
       setAmount('');
+      if (res.bankBalanceUpdate) {
+        const sign = res.bankBalanceUpdate.delta >= 0 ? '+' : '-';
+        setBalanceNotice(
+          `Valor em Conta (Pix) atualizado automaticamente (${sign}${formatBRL(Math.abs(res.bankBalanceUpdate.delta))} → ${formatBRL(res.bankBalanceUpdate.newBalance)}).`
+        );
+      }
       await loadFinancial();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao criar lançamento.');
@@ -446,10 +459,15 @@ export function FinancialView() {
           </div>
 
           <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-zinc-200">
+            <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-zinc-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h2 className="text-sm sm:text-base font-semibold text-zinc-950">
                 Extrato de Movimentações ({entries.length})
               </h2>
+              {balanceNotice && (
+                <span className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-lg">
+                  {balanceNotice}
+                </span>
+              )}
             </div>
 
             {loading ? (
@@ -471,7 +489,8 @@ export function FinancialView() {
                               {entry.description}
                             </p>
                             <p className="text-[11px] text-zinc-500 mt-0.5">
-                              {entry.category} ·{' '}
+                              {entry.category}
+                              {entry.paymentMethod ? ` · ${entry.paymentMethod}` : ''} ·{' '}
                               <span className="font-mono">
                                 {entry.dueDate ? formatDateBR(entry.dueDate) : formatDateBR(entry.createdAt)}
                               </span>
@@ -595,7 +614,14 @@ export function FinancialView() {
                                     : 'A Receber'}
                               </span>
                             </td>
-                            <td className="py-3 px-4 text-xs text-zinc-600">{entry.category}</td>
+                            <td className="py-3 px-4 text-xs text-zinc-600">
+                              <span>{entry.category}</span>
+                              {entry.paymentMethod && (
+                                <span className="block text-[10px] text-zinc-400">
+                                  {entry.paymentMethod}
+                                </span>
+                              )}
+                            </td>
                             <td className="py-3 px-4 text-zinc-950 font-medium">{entry.description}</td>
                             <td className="py-3 px-4 text-xs">
                               <span
@@ -922,18 +948,21 @@ export function FinancialView() {
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-zinc-700">Valor (R$) *</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                required
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
-              />
+              <label className="block text-xs font-medium text-zinc-700">Forma de Pagamento</label>
+              <select
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-zinc-200 rounded-lg bg-white"
+              >
+                <option value="Pix">Pix</option>
+                <option value="Dinheiro">Dinheiro</option>
+                <option value="Cartão de Crédito">Cartão de Crédito</option>
+                <option value="Cartão de Débito">Cartão de Débito</option>
+                <option value="Transferência / Boleto">Transferência / Boleto</option>
+                <option value="Outros">Outros</option>
+              </select>
             </div>
             <div className="space-y-1">
               <label className="block text-xs font-medium text-zinc-700">Data</label>
@@ -945,6 +974,27 @@ export function FinancialView() {
               />
             </div>
           </div>
+
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-zinc-700">Valor (R$) *</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono border border-zinc-200 rounded-lg"
+            />
+          </div>
+
+          {paymentMethod === 'Pix' && type !== 'a_receber' && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200/80 text-[11px] text-emerald-800">
+              {type === 'receita'
+                ? 'Receitas em Pix somam automaticamente ao Valor em Conta (Pix).'
+                : 'Despesas em Pix subtraem automaticamente do Valor em Conta (Pix).'}
+            </div>
+          )}
 
           <button
             type="submit"

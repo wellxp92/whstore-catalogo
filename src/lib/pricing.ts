@@ -412,4 +412,236 @@ export function buildMonthlyInvestmentForecast(
     });
 }
 
+export interface PaymentSplitInput {
+  method: string;
+  amount: number;
+  cardInstallments?: number;
+  cardFeePercent?: number | string | null;
+}
 
+export interface ResolvedPaymentSplit {
+  method: string;
+  grossAmount: number;
+  netAmount: number;
+  feeAmount: number;
+  feePercent: number;
+  installments: number;
+  isPix: boolean;
+  isCreditCard: boolean;
+}
+
+export interface ResolvedOrderPayments {
+  splits: ResolvedPaymentSplit[];
+  formattedMethod: string;
+  totalGrossPaid: number;
+  totalNetPaid: number;
+  totalCardFee: number;
+  pixPaidAmount: number;
+}
+
+function formatBRLInline(value: number): string {
+  return new Intl.NumberFormat('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  })
+    .format(value)
+    .replace(/\u00a0/g, ' ');
+}
+
+export function isPixPaymentMethod(paymentMethod: string | undefined | null): boolean {
+  const raw = (paymentMethod || '').trim();
+  if (!raw || raw.includes('+')) return false;
+  const norm = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return norm === 'pix' || /^pix(\s|\(|$)/.test(norm);
+}
+
+export function parseFormattedPaymentSplits(
+  paymentMethod: string | undefined | null
+): Array<{ method: string; amount: number; cardInstallments?: number; cardFeePercent?: number | null }> {
+  const raw = (paymentMethod || '').trim();
+  if (!raw || !raw.includes('+')) return [];
+  const parts = raw
+    .split(/\s*\+\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return [];
+
+  const parsed: Array<{
+    method: string;
+    amount: number;
+    cardInstallments?: number;
+    cardFeePercent?: number | null;
+  }> = [];
+
+  for (const part of parts) {
+    const amountMatch = part.match(/\(\s*R\$\s*([\d.,]+)\s*\)$/i);
+    if (!amountMatch) return [];
+    const numeric = Number.parseFloat(amountMatch[1].replace(/\./g, '').replace(',', '.'));
+    if (!Number.isFinite(numeric) || numeric < 0) return [];
+    const label = part.slice(0, amountMatch.index).trim();
+    if (!label) return [];
+    const isCard = isCreditCardPaymentMethod(label);
+    parsed.push({
+      method: isCard ? 'Cartão de Crédito' : label,
+      amount: Number(numeric.toFixed(2)),
+      ...(isCard
+        ? {
+            cardInstallments: parseCardInstallments(label),
+            cardFeePercent: parseCardFeePercent(label),
+          }
+        : {}),
+    });
+  }
+  return parsed;
+}
+
+export function formatMixedPaymentMethod(splits: ResolvedPaymentSplit[]): string {
+  const nonZero = splits.filter((s) => s.grossAmount > 0);
+  if (nonZero.length === 0) {
+    return splits[0]?.method || 'Pix';
+  }
+  if (nonZero.length === 1) {
+    return nonZero[0].method;
+  }
+  return nonZero.map((s) => `${s.method} (${formatBRLInline(s.grossAmount)})`).join(' + ');
+}
+
+export function resolveOrderPaymentSplits(params: {
+  paymentMethod?: string;
+  cardInstallments?: number;
+  cardFeePercent?: number | string | null;
+  grossPaid: number;
+  paymentSplits?: PaymentSplitInput[];
+}): ResolvedOrderPayments {
+  const grossTotal = Number(Math.max(0, Number(params.grossPaid || 0)).toFixed(2));
+  const rawSplits = Array.isArray(params.paymentSplits)
+    ? params.paymentSplits.filter((s) => s && (s.method || '').trim() && Number(s.amount) > 0)
+    : [];
+
+  if (rawSplits.length > 0) {
+    const resolved: ResolvedPaymentSplit[] = rawSplits.map((split) => {
+      const rawMethod = split.method.trim();
+      const amount = Number(Math.max(0, Number(split.amount)).toFixed(2));
+      const isCard = isCreditCardPaymentMethod(rawMethod);
+      if (isCard) {
+        const inst = normalizeCardInstallments(
+          split.cardInstallments ?? parseCardInstallments(rawMethod)
+        );
+        const feePct = normalizeCardFeePercent(
+          split.cardFeePercent ?? parseCardFeePercent(rawMethod),
+          inst
+        );
+        const breakdown = calculateCardFee(amount, inst, feePct);
+        return {
+          method: formatCreditCardMethod(inst, feePct),
+          grossAmount: amount,
+          netAmount: breakdown.netReceived,
+          feeAmount: breakdown.feeAmount,
+          feePercent: breakdown.feePercent,
+          installments: inst,
+          isPix: false,
+          isCreditCard: true,
+        };
+      }
+      return {
+        method: rawMethod,
+        grossAmount: amount,
+        netAmount: amount,
+        feeAmount: 0,
+        feePercent: 0,
+        installments: 1,
+        isPix: isPixPaymentMethod(rawMethod),
+        isCreditCard: false,
+      };
+    });
+
+    const totalGrossPaid = Number(
+      resolved.reduce((sum, s) => sum + s.grossAmount, 0).toFixed(2)
+    );
+    const totalNetPaid = Number(
+      resolved.reduce((sum, s) => sum + s.netAmount, 0).toFixed(2)
+    );
+    const totalCardFee = Number(
+      resolved.reduce((sum, s) => sum + s.feeAmount, 0).toFixed(2)
+    );
+    const pixPaidAmount = Number(
+      resolved
+        .filter((s) => s.isPix)
+        .reduce((sum, s) => sum + s.netAmount, 0)
+        .toFixed(2)
+    );
+
+    return {
+      splits: resolved,
+      formattedMethod: formatMixedPaymentMethod(resolved),
+      totalGrossPaid,
+      totalNetPaid,
+      totalCardFee,
+      pixPaidAmount,
+    };
+  }
+
+  // Fallback: check if paymentMethod string itself encodes splits (e.g. "Dinheiro (R$ 70,00) + Pix (R$ 110,00)")
+  const parsedFromLabel = parseFormattedPaymentSplits(params.paymentMethod);
+  if (parsedFromLabel.length >= 2) {
+    return resolveOrderPaymentSplits({
+      grossPaid: grossTotal,
+      paymentSplits: parsedFromLabel,
+    });
+  }
+
+  const rawMethod = (params.paymentMethod || 'Pix').trim() || 'Pix';
+  const isCard = isCreditCardPaymentMethod(rawMethod);
+  if (isCard) {
+    const inst = normalizeCardInstallments(
+      params.cardInstallments ?? parseCardInstallments(rawMethod)
+    );
+    const feePct = normalizeCardFeePercent(
+      params.cardFeePercent ?? parseCardFeePercent(rawMethod),
+      inst
+    );
+    const formatted = formatCreditCardMethod(inst, feePct);
+    const breakdown = grossTotal > 0 ? calculateCardFee(grossTotal, inst, feePct) : null;
+    const singleSplit: ResolvedPaymentSplit = {
+      method: formatted,
+      grossAmount: grossTotal,
+      netAmount: breakdown ? breakdown.netReceived : 0,
+      feeAmount: breakdown ? breakdown.feeAmount : 0,
+      feePercent: feePct,
+      installments: inst,
+      isPix: false,
+      isCreditCard: true,
+    };
+    return {
+      splits: [singleSplit],
+      formattedMethod: formatted,
+      totalGrossPaid: grossTotal,
+      totalNetPaid: singleSplit.netAmount,
+      totalCardFee: singleSplit.feeAmount,
+      pixPaidAmount: 0,
+    };
+  }
+
+  const pixFlag = isPixPaymentMethod(rawMethod);
+  const singleSplit: ResolvedPaymentSplit = {
+    method: rawMethod,
+    grossAmount: grossTotal,
+    netAmount: grossTotal,
+    feeAmount: 0,
+    feePercent: 0,
+    installments: 1,
+    isPix: pixFlag,
+    isCreditCard: false,
+  };
+  return {
+    splits: [singleSplit],
+    formattedMethod: rawMethod,
+    totalGrossPaid: grossTotal,
+    totalNetPaid: grossTotal,
+    totalCardFee: 0,
+    pixPaidAmount: pixFlag ? grossTotal : 0,
+  };
+}
