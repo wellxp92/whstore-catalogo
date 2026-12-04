@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, Check, Landmark, Pencil, Plus, Store, Trash2, X } from 'lucide-react';
+import { Banknote, Calendar, Check, Landmark, Pencil, Plus, Store, Trash2, X } from 'lucide-react';
 import {
   ModalTransition,
   TableSkeleton,
@@ -10,7 +10,9 @@ import {
   INVESTMENT_PAYMENT_METHODS,
   getDefaultCreditFirstBillMonth,
   getInvestmentDisplayPeriod,
+  isCashPaymentMethod,
   isInvestmentCreditMethod,
+  isPixPaymentMethod,
   resolveInvestmentInstallments,
 } from '../../lib/pricing.ts';
 import type { FinancialEntryRecord, InvestmentRecord } from '../../types/wh.ts';
@@ -24,6 +26,7 @@ interface FinancialSummary {
   netProfit: number;
   accountsReceivable: number;
   bankBalance: number;
+  cashBalance: number;
 }
 
 interface SupplierTotalSummary {
@@ -53,6 +56,7 @@ export function FinancialView() {
     netProfit: 0,
     accountsReceivable: 0,
     bankBalance: 0,
+    cashBalance: 0,
   });
   const [entries, setEntries] = useState<FinancialEntryRecord[]>([]);
   const [investmentsData, setInvestmentsData] = useState<InvestmentsResponse>({
@@ -65,10 +69,14 @@ export function FinancialView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Bank Balance ("Valor em Conta" Pix) inline edit
+  // Bank Balance ("Valor em Conta" Pix) & Cash Balance ("Dinheiro em Espécie") inline edits
   const [editingBalance, setEditingBalance] = useState(false);
   const [balanceInput, setBalanceInput] = useState('0');
   const [savingBalance, setSavingBalance] = useState(false);
+
+  const [editingCashBalance, setEditingCashBalance] = useState(false);
+  const [cashBalanceInput, setCashBalanceInput] = useState('0');
+  const [savingCashBalance, setSavingCashBalance] = useState(false);
 
   // New Entry Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -121,8 +129,10 @@ export function FinancialView() {
       setSummary({
         ...finData.summary,
         bankBalance: finData.summary.bankBalance ?? 0,
+        cashBalance: finData.summary.cashBalance ?? 0,
       });
       setBalanceInput(String(finData.summary.bankBalance ?? 0));
+      setCashBalanceInput(String(finData.summary.cashBalance ?? 0));
       setEntries(finData.entries);
       setInvestmentsData(invData);
     } catch (err) {
@@ -161,6 +171,26 @@ export function FinancialView() {
     return Array.from(map.values()).sort((a, b) => b.totalAmount - a.totalAmount);
   }, [investmentsData]);
 
+  const buildCombinedBalanceNotice = (
+    bankUpdate?: { previousBalance: number; newBalance: number; delta: number } | null,
+    cashUpdate?: { previousBalance: number; newBalance: number; delta: number } | null
+  ): string | null => {
+    const parts: string[] = [];
+    if (bankUpdate) {
+      const sign = bankUpdate.delta >= 0 ? '+' : '-';
+      parts.push(
+        `Pix em Conta (${sign}${formatBRL(Math.abs(bankUpdate.delta))} → ${formatBRL(bankUpdate.newBalance)})`
+      );
+    }
+    if (cashUpdate) {
+      const sign = cashUpdate.delta >= 0 ? '+' : '-';
+      parts.push(
+        `Dinheiro em Espécie (${sign}${formatBRL(Math.abs(cashUpdate.delta))} → ${formatBRL(cashUpdate.newBalance)})`
+      );
+    }
+    return parts.length > 0 ? `Saldo atualizado automaticamente: ${parts.join(' · ')}.` : null;
+  };
+
   const handleSaveBankBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     const numericVal = Number(balanceInput.replace(',', '.'));
@@ -171,17 +201,55 @@ export function FinancialView() {
     setSavingBalance(true);
     setError(null);
     try {
-      const res = await apiFetch<{ bankBalance: number }>('/api/admin/financial/bank-balance', {
-        method: 'PATCH',
-        body: JSON.stringify({ bankBalance: numericVal }),
-      });
-      setSummary((prev) => ({ ...prev, bankBalance: res.bankBalance }));
+      const res = await apiFetch<{ bankBalance: number; cashBalance?: number }>(
+        '/api/admin/financial/bank-balance',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ bankBalance: numericVal }),
+        }
+      );
+      setSummary((prev) => ({
+        ...prev,
+        bankBalance: res.bankBalance,
+        ...(res.cashBalance !== undefined ? { cashBalance: res.cashBalance } : {}),
+      }));
       setBalanceInput(String(res.bankBalance));
       setEditingBalance(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar valor em conta.');
     } finally {
       setSavingBalance(false);
+    }
+  };
+
+  const handleSaveCashBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numericVal = Number(cashBalanceInput.replace(',', '.'));
+    if (!Number.isFinite(numericVal)) {
+      setError('Informe um valor válido para o dinheiro em espécie.');
+      return;
+    }
+    setSavingCashBalance(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ bankBalance: number; cashBalance: number }>(
+        '/api/admin/financial/bank-balance',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ cashBalance: numericVal }),
+        }
+      );
+      setSummary((prev) => ({
+        ...prev,
+        bankBalance: res.bankBalance,
+        cashBalance: res.cashBalance,
+      }));
+      setCashBalanceInput(String(res.cashBalance));
+      setEditingCashBalance(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar dinheiro em espécie.');
+    } finally {
+      setSavingCashBalance(false);
     }
   };
 
@@ -193,6 +261,7 @@ export function FinancialView() {
       const res = await apiFetch<{
         entry: FinancialEntryRecord;
         bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+        cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
       }>('/api/admin/financial', {
         method: 'POST',
         body: JSON.stringify({
@@ -207,12 +276,8 @@ export function FinancialView() {
       setModalOpen(false);
       setDescription('');
       setAmount('');
-      if (res.bankBalanceUpdate) {
-        const sign = res.bankBalanceUpdate.delta >= 0 ? '+' : '-';
-        setBalanceNotice(
-          `Valor em Conta (Pix) atualizado automaticamente (${sign}${formatBRL(Math.abs(res.bankBalanceUpdate.delta))} → ${formatBRL(res.bankBalanceUpdate.newBalance)}).`
-        );
-      }
+      const notice = buildCombinedBalanceNotice(res.bankBalanceUpdate, res.cashBalanceUpdate);
+      if (notice) setBalanceNotice(notice);
       await loadFinancial();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao criar lançamento.');
@@ -266,10 +331,15 @@ export function FinancialView() {
 
   const handleSettle = async (id: number, status: 'liquidado' | 'cancelado') => {
     try {
-      await apiFetch(`/api/admin/financial/${id}`, {
+      const res = await apiFetch<{
+        bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+        cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+      }>(`/api/admin/financial/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       });
+      const notice = buildCombinedBalanceNotice(res.bankBalanceUpdate, res.cashBalanceUpdate);
+      if (notice) setBalanceNotice(notice);
       await loadFinancial();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao atualizar lançamento.');
@@ -293,14 +363,14 @@ export function FinancialView() {
 
   return (
     <div className="space-y-4 sm:space-y-6">
-      <TopProgressBar active={loading || saving || savingBalance} />
+      <TopProgressBar active={loading || saving || savingBalance || savingCashBalance} />
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
         <div>
           <h1 className="text-lg sm:text-2xl font-semibold text-zinc-950 tracking-tight">
             Financeiro &amp; Investimentos
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500">
-            Fluxo de caixa, saldo da conta Pix, recebíveis e histórico completo de compras por fornecedor.
+            Fluxo de caixa, saldo Pix em conta, dinheiro em espécie, recebíveis e compras por fornecedor.
           </p>
         </div>
 
@@ -367,8 +437,8 @@ export function FinancialView() {
 
       {subTab === 'cashflow' ? (
         <div className="space-y-4 sm:space-y-6">
-          {/* Cashflow KPI Grid (sem Total Investido, com Valor em Conta editável) */}
-          <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
+          {/* Cashflow KPI Grid (com Valor em Conta Pix, Dinheiro em Espécie e Saldo Total) */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
             <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5">
               <p className="text-[11px] sm:text-xs text-zinc-500">Receitas Recebidas</p>
               <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-emerald-700 mt-0.5 sm:mt-1 truncate">
@@ -440,7 +510,7 @@ export function FinancialView() {
                   <button
                     type="submit"
                     disabled={savingBalance}
-                    title="Salvar saldo"
+                    title="Salvar saldo Pix"
                     className="p-2 rounded-lg bg-zinc-950 text-white hover:bg-zinc-800 cursor-pointer disabled:opacity-50 shrink-0"
                   >
                     <Check className="h-3.5 w-3.5 text-amber-400" />
@@ -455,6 +525,71 @@ export function FinancialView() {
                   </button>
                 </form>
               )}
+            </div>
+
+            {/* Dinheiro em Espécie */}
+            <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] sm:text-xs text-zinc-500 flex items-center gap-1.5">
+                  <Banknote className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                  Dinheiro em Espécie
+                </p>
+                {!editingCashBalance && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCashBalanceInput(String(summary.cashBalance ?? 0));
+                      setEditingCashBalance(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-700 hover:text-zinc-950 underline cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    Atualizar
+                  </button>
+                )}
+              </div>
+
+              {!editingCashBalance ? (
+                <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-emerald-700 truncate">
+                  {formatBRL(summary.cashBalance)}
+                </p>
+              ) : (
+                <form onSubmit={handleSaveCashBalance} className="flex items-center gap-1.5 pt-0.5">
+                  <input
+                    type="number"
+                    step="0.01"
+                    autoFocus
+                    value={cashBalanceInput}
+                    onChange={(e) => setCashBalanceInput(e.target.value)}
+                    className="w-full min-w-0 px-2.5 py-1.5 text-sm font-mono border border-zinc-300 rounded-lg bg-white"
+                    placeholder="0.00"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingCashBalance}
+                    title="Salvar saldo em espécie"
+                    className="p-2 rounded-lg bg-zinc-950 text-white hover:bg-zinc-800 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <Check className="h-3.5 w-3.5 text-amber-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingCashBalance(false)}
+                    title="Cancelar"
+                    className="p-2 rounded-lg border border-zinc-200 text-zinc-500 hover:text-zinc-950 cursor-pointer shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {/* Saldo Combinado Pix + Espécie */}
+            <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-zinc-500">Saldo Total (Pix + Espécie)</p>
+              <p className="text-base sm:text-2xl font-semibold font-mono tabular-nums text-zinc-950 mt-0.5 sm:mt-1 truncate">
+                {formatBRL((summary.bankBalance ?? 0) + (summary.cashBalance ?? 0))}
+              </p>
             </div>
           </div>
 
@@ -988,11 +1123,15 @@ export function FinancialView() {
             />
           </div>
 
-          {paymentMethod === 'Pix' && type !== 'a_receber' && (
+          {type !== 'a_receber' && (isPixPaymentMethod(paymentMethod) || isCashPaymentMethod(paymentMethod)) && (
             <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200/80 text-[11px] text-emerald-800">
-              {type === 'receita'
-                ? 'Receitas em Pix somam automaticamente ao Valor em Conta (Pix).'
-                : 'Despesas em Pix subtraem automaticamente do Valor em Conta (Pix).'}
+              {isPixPaymentMethod(paymentMethod)
+                ? type === 'receita'
+                  ? 'Receitas em Pix somam automaticamente ao Valor em Conta (Pix).'
+                  : 'Despesas em Pix subtraem automaticamente do Valor em Conta (Pix).'
+                : type === 'receita'
+                  ? 'Receitas em Dinheiro somam automaticamente ao saldo de Dinheiro em Espécie.'
+                  : 'Despesas em Dinheiro subtraem automaticamente do saldo de Dinheiro em Espécie.'}
             </div>
           )}
 

@@ -24,9 +24,16 @@ import { HeroBanner } from './components/HeroBanner.tsx';
 import { ProductCatalog } from './components/ProductCatalog.tsx';
 import { CartDrawer } from './components/CartDrawer.tsx';
 import { Footer } from './components/Footer.tsx';
+import { resolveApiUrl } from './lib/apiUrl.ts';
+import {
+  CHRISTMAS_GIFT_SKU,
+  isChristmasGiftProductName,
+  isDecemberPromotionActive,
+} from './lib/christmasGift.ts';
 
 const CART_STORAGE_KEY = 'wh_store_cart_v1';
 const FAVORITES_STORAGE_KEY = 'wh_store_favorites_v1';
+const CHRISTMAS_KIT_DISMISSED_KEY = 'wh_store_christmas_kit_dismissed_v1';
 
 function getInitialRoute(): 'catalog' | 'admin' {
   if (typeof window === 'undefined') return 'catalog';
@@ -59,11 +66,24 @@ function PublicStorefront({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const [showOnlyFavorites, setShowOnlyFavorites] = useState(false);
   const [isCartOpen, setIsCartOpen] = useState(false);
+  const [christmasKit, setChristmasKit] = useState<Product | null>(null);
+  const [christmasKitDismissed, setChristmasKitDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(CHRISTMAS_KIT_DISMISSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const settingsRef = useRef(settings);
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  const cartRef = useRef(cart);
+  useEffect(() => {
+    cartRef.current = cart;
+  }, [cart]);
 
   useEffect(() => {
     try {
@@ -80,6 +100,103 @@ function PublicStorefront({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       console.warn('Erro ao salvar sacola no LocalStorage:', err);
     }
   }, [cart]);
+
+  useEffect(() => {
+    try {
+      if (christmasKitDismissed) {
+        localStorage.setItem(CHRISTMAS_KIT_DISMISSED_KEY, '1');
+      } else {
+        localStorage.removeItem(CHRISTMAS_KIT_DISMISSED_KEY);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, [christmasKitDismissed]);
+
+  const syncChristmasKit = useCallback(async () => {
+    if (!isDecemberPromotionActive()) {
+      setChristmasKit(null);
+      return;
+    }
+    try {
+      const res = await fetch(resolveApiUrl('/api/public/christmas-kit'));
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        const fallbackKit = (settingsRef.current.products || []).find(
+          (p) => p.inStock !== false && isChristmasGiftProductName(p.name)
+        );
+        if (fallbackKit) setChristmasKit(fallbackKit);
+        return;
+      }
+      const data = (await res.json()) as {
+        active?: boolean;
+        product?: {
+          id: string;
+          name: string;
+          category?: string;
+          price: number;
+          image?: string;
+          description?: string;
+          inStock?: boolean;
+        } | null;
+      };
+      if (data.active && data.product && data.product.inStock !== false) {
+        const kitProduct: Product = {
+          id: String(data.product.id || CHRISTMAS_GIFT_SKU),
+          name: String(data.product.name),
+          category: String(data.product.category || 'Kits para presentear'),
+          price: Number(data.product.price || 0),
+          image: String(data.product.image || ''),
+          description: String(data.product.description || ''),
+          inStock: true,
+        };
+        setChristmasKit(kitProduct);
+        setCart((prev) => {
+          let changed = false;
+          const updated = prev.map((item) => {
+            if (
+              item.product.id === kitProduct.id ||
+              isChristmasGiftProductName(item.product.name)
+            ) {
+              if (
+                item.product.price !== kitProduct.price ||
+                item.product.name !== kitProduct.name ||
+                item.product.image !== kitProduct.image ||
+                item.product.category !== kitProduct.category
+              ) {
+                changed = true;
+                return { ...item, product: kitProduct };
+              }
+            }
+            return item;
+          });
+          return changed ? updated : prev;
+        });
+      } else {
+        setChristmasKit(null);
+      }
+    } catch {
+      const fallbackKit = (settingsRef.current.products || []).find(
+        (p) => p.inStock !== false && isChristmasGiftProductName(p.name)
+      );
+      if (fallbackKit) setChristmasKit(fallbackKit);
+    }
+  }, []);
+
+  useEffect(() => {
+    syncChristmasKit();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        syncChristmasKit();
+      }
+    };
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', onFocusOrVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('focus', onFocusOrVisible);
+    };
+  }, [syncChristmasKit]);
 
   useEffect(() => {
     let isMounted = true;
@@ -331,31 +448,70 @@ function PublicStorefront({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     }
   }, []);
 
-  const handleAddToCart = useCallback((product: Product) => {
-    setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
-      if (existing) {
-        return prev.map((item) =>
-          item.product.id === product.id ? { ...item, quantity: item.quantity + 1 } : item
-        );
-      }
-      return [...prev, { product, quantity: 1 }];
-    });
-  }, []);
+  const handleAddToCart = useCallback(
+    (product: Product) => {
+      setCart((prev) => {
+        const existing = prev.find((item) => item.product.id === product.id);
+        let next = existing
+          ? prev.map((item) =>
+              item.product.id === product.id ? { ...item, quantity: item.quantity + 1 } : item
+            )
+          : [...prev, { product, quantity: 1 }];
 
-  const handleUpdateQuantity = useCallback((productId: string, quantity: number) => {
-    setCart((prev) => {
-      if (quantity <= 0) {
-        return prev.filter((item) => item.product.id !== productId);
+        const shouldAutoAttachKit =
+          isDecemberPromotionActive() &&
+          christmasKit &&
+          christmasKit.inStock !== false &&
+          !christmasKitDismissed &&
+          !isChristmasGiftProductName(product.name);
+
+        if (shouldAutoAttachKit) {
+          const alreadyInCart = next.some(
+            (item) =>
+              item.product.id === christmasKit.id ||
+              isChristmasGiftProductName(item.product.name)
+          );
+          if (!alreadyInCart) {
+            next = [...next, { product: christmasKit, quantity: 1 }];
+          }
+        }
+
+        return next;
+      });
+    },
+    [christmasKit, christmasKitDismissed]
+  );
+
+  const handleUpdateQuantity = useCallback(
+    (productId: string, quantity: number) => {
+      const currentCart = cartRef.current;
+      const target = currentCart.find((item) => item.product.id === productId);
+      const nextCart =
+        quantity <= 0
+          ? currentCart.filter((item) => item.product.id !== productId)
+          : currentCart.map((item) =>
+              item.product.id === productId ? { ...item, quantity } : item
+            );
+
+      if (quantity <= 0 && target) {
+        const removedIsKit =
+          (christmasKit && target.product.id === christmasKit.id) ||
+          isChristmasGiftProductName(target.product.name);
+        if (nextCart.length === 0) {
+          setChristmasKitDismissed(false);
+        } else if (removedIsKit) {
+          setChristmasKitDismissed(true);
+        }
       }
-      return prev.map((item) =>
-        item.product.id === productId ? { ...item, quantity } : item
-      );
-    });
-  }, []);
+
+      setCart(nextCart);
+    },
+    [christmasKit]
+  );
 
   const handleClearCart = useCallback(() => {
     setCart([]);
+    setChristmasKitDismissed(false);
   }, []);
 
   const handleToggleFavorite = useCallback((productId: string) => {

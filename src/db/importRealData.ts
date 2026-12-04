@@ -1,4 +1,9 @@
 import { eq, inArray, sql } from 'drizzle-orm';
+import {
+  CHRISTMAS_GIFT_NAME,
+  CHRISTMAS_GIFT_SKU,
+  isChristmasGiftProductName,
+} from '../lib/christmasGift.ts';
 import { db } from './index.ts';
 import {
   customers,
@@ -1094,6 +1099,68 @@ export async function syncCatalogAndPdfProducts(supabaseApiKey?: string): Promis
   };
 }
 
+export async function ensureChristmasKitProduct(): Promise<void> {
+  const existingRows = await db
+    .select({
+      id: products.id,
+      sku: products.sku,
+      name: products.name,
+    })
+    .from(products);
+
+  const alreadyExists = existingRows.some(
+    (p) => p.sku === CHRISTMAS_GIFT_SKU || isChristmasGiftProductName(p.name)
+  );
+  if (alreadyExists) return;
+
+  const priorSeedMove = await db
+    .select({ id: stockMovements.id })
+    .from(stockMovements)
+    .where(eq(stockMovements.reason, 'Cadastro inicial — Kit Natalino em estoque'))
+    .limit(1);
+  if (priorSeedMove.length > 0) return;
+
+  const [inserted] = await db
+    .insert(products)
+    .values({
+      sku: CHRISTMAS_GIFT_SKU,
+      name: CHRISTMAS_GIFT_NAME,
+      description: 'Kit Natalino especial WH Store.',
+      category: 'Kits para presentear',
+      stockCategory: 'Embalagens',
+      warrantyCode: '',
+      imageUrl: '/src/assets/images/product_prata_925_1795140075389.jpg',
+      extraImages: '[]',
+      videoUrl: '',
+      installmentsText: '',
+      costPrice: '0.00',
+      suggestedPrice: '0.00',
+      salePrice: '0.00',
+      unitProfit: '0.00',
+      purchasedQty: 10,
+      soldQty: 0,
+      stockQty: 10,
+      minStock: 1,
+      inCatalog: false,
+      active: true,
+    })
+    .onConflictDoNothing()
+    .returning();
+
+  if (inserted) {
+    await db.insert(stockMovements).values({
+      productId: inserted.id,
+      productName: inserted.name,
+      type: 'entrada',
+      quantity: 10,
+      previousStock: 0,
+      newStock: 10,
+      reason: 'Cadastro inicial — Kit Natalino em estoque',
+      createdByEmail: 'sistema@whstore.com.br',
+    });
+  }
+}
+
 export async function importPdfCommercialDataIfNeeded() {
   // 1. Ensure store settings reflect WH Store real WhatsApp
   const settingsRows = await db.select().from(storeSettings).limit(1);
@@ -1116,6 +1183,9 @@ export async function importPdfCommercialDataIfNeeded() {
   if (Number(prodTotal || 0) < 50) {
     await syncCatalogAndPdfProducts();
   }
+
+  // 2B. Ensure Kit Natalino exists once in stock as a normal editable product (open price)
+  await ensureChristmasKitProduct();
 
   // 3. Seed 54 PDF Customers if customers table is empty
   const [{ custTotal }] = await db

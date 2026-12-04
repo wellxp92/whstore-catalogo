@@ -25,7 +25,7 @@ import {
   syncCatalogAndPdfProducts,
   syncProductsStockToSupabase,
 } from './src/db/importRealData.ts';
-import { ensureInitialCatalogSeed } from './src/db/seed.ts';
+import { ensureInitialCatalogSeed, ensureSchemaExtensions } from './src/db/seed.ts';
 import {
   type AuthRequest,
   MAX_AUTHORIZED_DEVICES,
@@ -43,6 +43,7 @@ import {
   formatCreditCardMethod,
   formatMixedPaymentMethod,
   getInvestmentDisplayPeriod,
+  isCashPaymentMethod,
   isCreditCardPaymentMethod,
   isPixPaymentMethod,
   normalizeCardFeePercent,
@@ -53,6 +54,11 @@ import {
   resolveInvestmentInstallments,
   resolveOrderPaymentSplits,
 } from './src/lib/pricing.ts';
+import {
+  CHRISTMAS_GIFT_SKU,
+  isChristmasGiftProductName,
+  isDecemberPromotionActive,
+} from './src/lib/christmasGift.ts';
 import {
   checkAuthRateLimit,
   hashPassword,
@@ -316,10 +322,44 @@ async function adjustBankBalanceTx(
   return { previousBalance, newBalance, delta: roundedDelta };
 }
 
+async function adjustCashBalanceTx(
+  tx: DbTx,
+  deltaCash: number
+): Promise<BankBalanceUpdateInfo | null> {
+  const roundedDelta = Number(deltaCash.toFixed(2));
+  if (!Number.isFinite(roundedDelta) || Math.abs(roundedDelta) < 0.005) {
+    return null;
+  }
+  const rows = await tx.select().from(storeSettings).limit(1);
+  const current = rows[0];
+  if (!current) {
+    const newBalance = Math.max(0, roundedDelta);
+    await tx.insert(storeSettings).values({
+      whatsappNumber: '5581989947016',
+      storeName: 'WH Store',
+      cashBalance: newBalance.toFixed(2),
+    });
+    return { previousBalance: 0, newBalance, delta: roundedDelta };
+  }
+  const previousBalance = toNum(current.cashBalance);
+  const newBalance = Math.max(0, Number((previousBalance + roundedDelta).toFixed(2)));
+  await tx
+    .update(storeSettings)
+    .set({ cashBalance: newBalance.toFixed(2), updatedAt: new Date() })
+    .where(eq(storeSettings.id, current.id));
+  return { previousBalance, newBalance, delta: roundedDelta };
+}
+
 function formatPixAutoTag(delta: number): string {
   const rounded = Number(delta.toFixed(2));
   if (!Number.isFinite(rounded) || Math.abs(rounded) < 0.005) return '';
   return `[PixAuto:${rounded >= 0 ? '+' : ''}${rounded.toFixed(2)}]`;
+}
+
+function formatCashAutoTag(delta: number): string {
+  const rounded = Number(delta.toFixed(2));
+  if (!Number.isFinite(rounded) || Math.abs(rounded) < 0.005) return '';
+  return `[CashAuto:${rounded >= 0 ? '+' : ''}${rounded.toFixed(2)}]`;
 }
 
 async function getOrderAutoPixNetCreditedTx(tx: DbTx, orderId: number): Promise<number> {
@@ -330,6 +370,22 @@ async function getOrderAutoPixNetCreditedTx(tx: DbTx, orderId: number): Promise<
   let sum = 0;
   for (const row of rows) {
     const matches = (row.note || '').matchAll(/\[PixAuto:([+-]?\d+(?:\.\d+)?)\]/g);
+    for (const m of matches) {
+      const val = Number.parseFloat(m[1]);
+      if (Number.isFinite(val)) sum += val;
+    }
+  }
+  return Number(sum.toFixed(2));
+}
+
+async function getOrderAutoCashNetCreditedTx(tx: DbTx, orderId: number): Promise<number> {
+  const rows = await tx
+    .select({ note: orderStatusHistory.note })
+    .from(orderStatusHistory)
+    .where(eq(orderStatusHistory.orderId, orderId));
+  let sum = 0;
+  for (const row of rows) {
+    const matches = (row.note || '').matchAll(/\[CashAuto:([+-]?\d+(?:\.\d+)?)\]/g);
     for (const m of matches) {
       const val = Number.parseFloat(m[1]);
       if (Number.isFinite(val)) sum += val;
@@ -528,6 +584,41 @@ app.get('/api/public/catalog', async (_req, res) => {
   }
 });
 
+app.get('/api/public/christmas-kit', async (_req, res) => {
+  try {
+    await ensureInitialCatalogSeed();
+    const allProducts = await db.select().from(products);
+    const kit = allProducts.find(
+      (p) =>
+        (p.sku === CHRISTMAS_GIFT_SKU || isChristmasGiftProductName(p.name)) &&
+        p.active &&
+        p.stockQty > 0
+    );
+
+    if (!kit || !isDecemberPromotionActive()) {
+      return res.json({ active: false, product: null });
+    }
+
+    return res.json({
+      active: true,
+      product: {
+        id: kit.sku,
+        dbId: kit.id,
+        name: kit.name,
+        category: kit.category || 'Kits para presentear',
+        price: toNum(kit.salePrice),
+        image: kit.imageUrl,
+        description: kit.description,
+        inStock: kit.active && kit.stockQty > 0,
+        stockQty: kit.stockQty,
+      },
+    });
+  } catch (error) {
+    console.error('Failed to load christmas kit product:', error);
+    res.status(500).json({ active: false, product: null });
+  }
+});
+
 app.get('/api/config/supabase', (_req, res) => {
   try {
     let url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
@@ -662,10 +753,12 @@ app.post('/api/public/whatsapp-intent', async (req, res) => {
       const orderCode = `WH-${Date.now().toString().slice(-4)}${suffix.toString().slice(-2)}`;
       const todayIso = new Date().toISOString().slice(0, 10);
 
+      const hasOpenPriceItems = preparedItems.some((it) => it.unitPrice <= 0);
       const linesText = preparedItems
-        .map(
-          (it) =>
-            `• ${it.quantity}x ${it.productName} (${formatBRL(it.unitPrice)}) = ${formatBRL(it.lineTotal)}`
+        .map((it) =>
+          it.unitPrice <= 0
+            ? `• ${it.quantity}x ${it.productName} — *Valor a definir (confirmar com a loja)*`
+            : `• ${it.quantity}x ${it.productName} (${formatBRL(it.unitPrice)}) = ${formatBRL(it.lineTotal)}`
         )
         .join('\n');
 
@@ -682,7 +775,7 @@ app.post('/api/public/whatsapp-intent', async (req, res) => {
         '*Peças selecionadas:*',
         linesText,
         '',
-        `*Subtotal estimado:* ${formatBRL(subtotal)}`,
+        `*Subtotal estimado:* ${formatBRL(subtotal)}${hasOpenPriceItems ? ' (+ item com valor a definir)' : ''}`,
         notes?.trim() ? `*Observações:* ${notes.trim()}` : '',
         '',
         '_Aguardando confirmação de disponibilidade, frete e dados para pagamento._',
@@ -1294,6 +1387,7 @@ app.get('/api/admin/settings', requireAuth, async (_req, res) => {
             whatsappNumber: s.whatsappNumber,
             storeName: s.storeName,
             bankBalance: toNum(s.bankBalance),
+            cashBalance: toNum(s.cashBalance),
             updatedAt: s.updatedAt,
           }
         : null,
@@ -1306,15 +1400,18 @@ app.get('/api/admin/settings', requireAuth, async (_req, res) => {
 
 app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']), async (req, res) => {
   try {
-    const { whatsappNumber, storeName, bankBalance } = req.body as {
+    const { whatsappNumber, storeName, bankBalance, cashBalance } = req.body as {
       whatsappNumber?: string;
       storeName?: string;
       bankBalance?: number;
+      cashBalance?: number;
     };
     const rows = await db.select().from(storeSettings).limit(1);
     const existing = rows[0];
     const hasBankBalance = bankBalance !== undefined && Number.isFinite(Number(bankBalance));
     const safeBankBalance = hasBankBalance ? Number(bankBalance).toFixed(2) : undefined;
+    const hasCashBalance = cashBalance !== undefined && Number.isFinite(Number(cashBalance));
+    const safeCashBalance = hasCashBalance ? Number(cashBalance).toFixed(2) : undefined;
 
     if (!existing) {
       const [created] = await db
@@ -1323,6 +1420,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
           whatsappNumber: normalizePhone(whatsappNumber || '5581989947016'),
           storeName: (storeName || 'WH Store').trim(),
           bankBalance: safeBankBalance ?? '0.00',
+          cashBalance: safeCashBalance ?? '0.00',
         })
         .returning();
       return res.json({
@@ -1331,6 +1429,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
           whatsappNumber: created.whatsappNumber,
           storeName: created.storeName,
           bankBalance: toNum(created.bankBalance),
+          cashBalance: toNum(created.cashBalance),
           updatedAt: created.updatedAt,
         },
       });
@@ -1342,6 +1441,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
         ...(whatsappNumber ? { whatsappNumber: normalizePhone(whatsappNumber) } : {}),
         ...(storeName ? { storeName: storeName.trim() } : {}),
         ...(safeBankBalance !== undefined ? { bankBalance: safeBankBalance } : {}),
+        ...(safeCashBalance !== undefined ? { cashBalance: safeCashBalance } : {}),
         updatedAt: new Date(),
       })
       .where(eq(storeSettings.id, existing.id))
@@ -1352,6 +1452,7 @@ app.patch('/api/admin/settings', requireAuth, requireRole(['admin', 'gerente']),
         whatsappNumber: updated.whatsappNumber,
         storeName: updated.storeName,
         bankBalance: toNum(updated.bankBalance),
+        cashBalance: toNum(updated.cashBalance),
         updatedAt: updated.updatedAt,
       },
     });
@@ -2197,7 +2298,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
     } = req.body as {
       customerName: string;
       customerPhone?: string;
-      items: Array<{ productId: number; quantity: number }>;
+      items: Array<{ productId: number; quantity: number; isGift?: boolean }>;
       discount?: number;
       shippingCost?: number;
       paymentMethod?: string;
@@ -2231,6 +2332,14 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         .where(inArray(products.id, productIds));
       const productMap = new Map(dbProducts.map((p) => [p.id, p]));
 
+      // Track total qty requested per product across lines (e.g. if gift item shares SKU)
+      const qtyByProductId = new Map<number, number>();
+      for (const item of items) {
+        const pid = Number(item.productId);
+        const qty = Math.max(1, Math.floor(Number(item.quantity || 1)));
+        qtyByProductId.set(pid, (qtyByProductId.get(pid) || 0) + qty);
+      }
+
       let subtotal = 0;
       let totalCost = 0;
       const preparedItems: Array<{
@@ -2252,10 +2361,11 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         const product = productMap.get(Number(item.productId));
         const qty = Math.max(1, Math.floor(Number(item.quantity || 1)));
         if (!product) throw new Error('PRODUCT_NOT_FOUND');
-        if (confirmPaymentNow && product.stockQty < qty) {
+        const totalRequestedForProduct = qtyByProductId.get(product.id) ?? qty;
+        if (product.stockQty < totalRequestedForProduct) {
           throw new Error(`INSUFFICIENT_STOCK:${product.name}`);
         }
-        const unitPrice = toNum(product.salePrice);
+        const unitPrice = item.isGift ? 0 : toNum(product.salePrice);
         const unitCost = toNum(product.costPrice);
         const lineTotal = unitPrice * qty;
         subtotal += lineTotal;
@@ -2263,7 +2373,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         preparedItems.push({
           productId: product.id,
           sku: product.sku,
-          productName: product.name,
+          productName: item.isGift ? `${product.name} (Brinde)` : product.name,
           category: product.stockCategory || product.category,
           inCatalog: product.inCatalog,
           quantity: qty,
@@ -2331,6 +2441,9 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
       const autoWarranties = preparedItems.map((i) => i.warrantyCode).filter(Boolean).join(', ');
       const estProfit = Number(Math.max(0, subtotal - disc - cardFeeAmount - totalCost).toFixed(2));
 
+      // All registered sales (both paid AND fiado/a prazo) deduct stock immediately so Stock, Sales & Vitrine stay synchronized
+      const shouldDeductStockNow = initialStatus !== 'cancelado' && initialStatus !== 'aguardando_confirmacao';
+
       const [newOrder] = await tx
         .insert(orders)
         .values({
@@ -2356,7 +2469,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
           saleDate: finalSaleDate,
           paymentDate: paidVal > 0 ? finalSaleDate : null,
           billingMonth: finalSaleDate.slice(0, 7),
-          stockDeducted: isPaidFull,
+          stockDeducted: shouldDeductStockNow,
           notes: (notes || '').trim(),
           confirmedAt: new Date(),
           paidAt: remainingVal <= 0 ? new Date() : null,
@@ -2377,36 +2490,50 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
       );
 
       const vitrineSyncItems: SupabaseStockUpdateInput[] = [];
-      if (isPaidFull) {
+      if (shouldDeductStockNow) {
+        const runningStock = new Map<number, { stock: number; sold: number; prod: typeof preparedItems[number] }>();
         for (const it of preparedItems) {
-          const newStock = it.currentStock - it.quantity;
+          const prevState = runningStock.get(it.productId) || {
+            stock: it.currentStock,
+            sold: it.soldQty,
+            prod: it,
+          };
+          const prevStock = prevState.stock;
+          const newStock = prevStock - it.quantity;
+          const newSold = prevState.sold + it.quantity;
+          runningStock.set(it.productId, { stock: newStock, sold: newSold, prod: it });
+
           await tx
             .update(products)
             .set({
               stockQty: newStock,
-              soldQty: it.soldQty + it.quantity,
+              soldQty: newSold,
               active: newStock > 0,
               updatedAt: new Date(),
             })
             .where(eq(products.id, it.productId));
-
-          vitrineSyncItems.push({
-            sku: it.sku,
-            name: it.productName,
-            inCatalog: it.inCatalog,
-            stockQty: newStock,
-          });
 
           await tx.insert(stockMovements).values({
             productId: it.productId,
             productName: it.productName,
             type: 'venda_confirmada',
             quantity: it.quantity,
-            previousStock: it.currentStock,
+            previousStock: prevStock,
             newStock,
-            reason: `Baixa automática — Pedido #${orderCode}`,
+            reason: isPaidFull
+              ? `Baixa automática — Pedido #${orderCode}`
+              : `Baixa automática (Fiado / A prazo) — Pedido #${orderCode}`,
             orderId: newOrder.id,
             createdByEmail: req.dbUser?.email || 'admin',
+          });
+        }
+
+        for (const [, st] of runningStock) {
+          vitrineSyncItems.push({
+            sku: st.prod.sku,
+            name: st.prod.productName.replace(/\s*\(Brinde\)$/, ''),
+            inCatalog: st.prod.inCatalog,
+            stockQty: st.stock,
           });
         }
       }
@@ -2454,10 +2581,19 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
         resolvedPayments.pixPaidAmount > 0
           ? await adjustBankBalanceTx(tx, resolvedPayments.pixPaidAmount)
           : null;
+      const cashBalanceUpdate =
+        resolvedPayments.cashPaidAmount > 0
+          ? await adjustCashBalanceTx(tx, resolvedPayments.cashPaidAmount)
+          : null;
+
       const pixTag = bankBalanceUpdate ? ` ${formatPixAutoTag(bankBalanceUpdate.delta)}` : '';
-      const pixHumanNote = bankBalanceUpdate
-        ? ` Saldo Pix em conta atualizado (+${formatBRL(bankBalanceUpdate.delta)}).`
-        : '';
+      const cashTag = cashBalanceUpdate ? ` ${formatCashAutoTag(cashBalanceUpdate.delta)}` : '';
+      const balanceHumanNotes = [
+        bankBalanceUpdate ? `Saldo Pix em conta atualizado (+${formatBRL(bankBalanceUpdate.delta)}).` : '',
+        cashBalanceUpdate ? `Dinheiro em espécie atualizado (+${formatBRL(cashBalanceUpdate.delta)}).` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
 
       await tx.insert(orderStatusHistory).values({
         orderId: newOrder.id,
@@ -2472,12 +2608,12 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
               ? `Pedido cadastrado (${resolvedPaymentMethod} · Líquido recebido: ${formatBRL(paidVal)}, taxa cartão ${formatBRL(cardFeeAmount)}).`
               : `Pedido cadastrado (${resolvedPaymentMethod}) com pagamento confirmado e baixa automática de estoque.`
             : paidVal > 0
-              ? `Pedido cadastrado com entrada de ${formatBRL(paidVal)} (${resolvedPaymentMethod}) e saldo de ${formatBRL(remainingVal)}.`
-              : 'Pedido cadastrado no painel aguardando quitação.'
-        }${pixHumanNote}${pixTag}`,
+              ? `Pedido cadastrado com entrada de ${formatBRL(paidVal)} (${resolvedPaymentMethod}), saldo de ${formatBRL(remainingVal)} e baixa automática no estoque.`
+              : 'Pedido fiado cadastrado com baixa automática no estoque aguardando pagamento.'
+        }${balanceHumanNotes ? ` ${balanceHumanNotes}` : ''}${pixTag}${cashTag}`,
       });
 
-      return { newOrder, vitrineSyncItems, bankBalanceUpdate };
+      return { newOrder, vitrineSyncItems, bankBalanceUpdate, cashBalanceUpdate };
     });
 
     const syncRes = await syncVitrineStock(txResult.vitrineSyncItems);
@@ -2485,6 +2621,7 @@ app.post('/api/admin/orders', requireAuth, requireRole(['admin', 'gerente', 'ope
     res.status(201).json({
       order: hydrated,
       bankBalanceUpdate: txResult.bankBalanceUpdate,
+      cashBalanceUpdate: txResult.cashBalanceUpdate,
       vitrineSyncedCount: syncRes.updated,
     });
   } catch (error: unknown) {
@@ -2668,7 +2805,9 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
       }
 
       const prevAutoPix = await getOrderAutoPixNetCreditedTx(tx, existing.id);
+      const prevAutoCash = await getOrderAutoCashNetCreditedTx(tx, existing.id);
       let bankBalanceUpdate: BankBalanceUpdateInfo | null = null;
+      let cashBalanceUpdate: BankBalanceUpdateInfo | null = null;
       let receiptHistoryExtra = '';
 
       if (payDelta > 0) {
@@ -2708,6 +2847,9 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
 
         if (receiptResolved.pixPaidAmount > 0) {
           bankBalanceUpdate = await adjustBankBalanceTx(tx, receiptResolved.pixPaidAmount);
+        }
+        if (receiptResolved.cashPaidAmount > 0) {
+          cashBalanceUpdate = await adjustCashBalanceTx(tx, receiptResolved.cashPaidAmount);
         }
         receiptHistoryExtra = ` (${receiptResolved.formattedMethod})`;
 
@@ -2808,6 +2950,9 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
             if (remResolved.pixPaidAmount > 0) {
               bankBalanceUpdate = await adjustBankBalanceTx(tx, remResolved.pixPaidAmount);
             }
+            if (remResolved.cashPaidAmount > 0) {
+              cashBalanceUpdate = await adjustCashBalanceTx(tx, remResolved.cashPaidAmount);
+            }
           } else {
             if (cleanOrderSplits.length > 0) {
               const orderSplitsSum = Number(
@@ -2838,18 +2983,24 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
               cleanOrderSplits.length > 0;
 
             let pixDelta = 0;
-            if (isSettlingNow || prevAutoPix > 0) {
+            let cashDelta = 0;
+            if (isSettlingNow || prevAutoPix > 0 || prevAutoCash > 0) {
               pixDelta = Number((fullResolved.pixPaidAmount - prevAutoPix).toFixed(2));
+              cashDelta = Number((fullResolved.cashPaidAmount - prevAutoCash).toFixed(2));
             } else if (paymentChanged) {
               const prevResolved = resolveOrderPaymentSplits({
                 paymentMethod: existing.paymentMethod,
                 grossPaid: toNum(existing.totalAmount),
               });
               pixDelta = Number((fullResolved.pixPaidAmount - prevResolved.pixPaidAmount).toFixed(2));
+              cashDelta = Number((fullResolved.cashPaidAmount - prevResolved.cashPaidAmount).toFixed(2));
             }
 
             if (Math.abs(pixDelta) >= 0.01) {
               bankBalanceUpdate = await adjustBankBalanceTx(tx, pixDelta);
+            }
+            if (Math.abs(cashDelta) >= 0.01) {
+              cashBalanceUpdate = await adjustCashBalanceTx(tx, cashDelta);
             }
           }
 
@@ -2862,6 +3013,9 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
           cardFeeTotal = 0;
           if (prevAutoPix > 0) {
             bankBalanceUpdate = await adjustBankBalanceTx(tx, -prevAutoPix);
+          }
+          if (prevAutoCash > 0) {
+            cashBalanceUpdate = await adjustCashBalanceTx(tx, -prevAutoCash);
           }
         } else {
           // Non-paid edit (e.g. pending/confirmado)
@@ -2899,53 +3053,57 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
 
       const vitrineSyncItems: SupabaseStockUpdateInput[] = [];
 
-      // Case 1: Full payment confirmed -> deduct stock if not yet deducted & settle financial revenue
+      // Case 1: Any confirmed/fiado/paid sale deducts stock immediately (even if unpaid/fiado)
+      if (nextStatus !== 'cancelado' && nextStatus !== 'aguardando_confirmacao' && !existing.stockDeducted) {
+        for (const item of items) {
+          const [prod] = await tx
+            .select()
+            .from(products)
+            .where(eq(products.id, item.productId));
+          if (!prod) throw new Error('PRODUCT_NOT_FOUND');
+          if (prod.stockQty < item.quantity) {
+            throw new Error(`INSUFFICIENT_STOCK:${prod.name}`);
+          }
+          const newStock = prod.stockQty - item.quantity;
+          await tx
+            .update(products)
+            .set({
+              stockQty: newStock,
+              soldQty: prod.soldQty + item.quantity,
+              active: newStock > 0,
+              updatedAt: new Date(),
+            })
+            .where(eq(products.id, prod.id));
+
+          vitrineSyncItems.push({
+            sku: prod.sku,
+            name: prod.name,
+            inCatalog: prod.inCatalog,
+            stockQty: newStock,
+          });
+
+          await tx.insert(stockMovements).values({
+            productId: prod.id,
+            productName: prod.name,
+            type: nextPaymentStatus === 'pago' ? 'venda_confirmada' : 'venda_fiado',
+            quantity: item.quantity,
+            previousStock: prod.stockQty,
+            newStock,
+            reason:
+              nextPaymentStatus === 'pago'
+                ? `Baixa automática — Confirmação de pagamento #${existing.orderCode}`
+                : `Baixa automática — Venda confirmada / fiado #${existing.orderCode}`,
+            orderId: existing.id,
+            createdByEmail: req.dbUser?.email || 'admin',
+          });
+        }
+        nextStockDeducted = true;
+      }
+
+      // Case 1B: Full payment confirmed -> settle financial revenue
       if (nextPaymentStatus === 'pago' && nextStatus !== 'cancelado') {
         if (!paidAt) paidAt = new Date();
         if (!paymentDate) paymentDate = todayIso;
-
-        if (!existing.stockDeducted) {
-          for (const item of items) {
-            const [prod] = await tx
-              .select()
-              .from(products)
-              .where(eq(products.id, item.productId));
-            if (!prod) throw new Error('PRODUCT_NOT_FOUND');
-            if (prod.stockQty < item.quantity) {
-              throw new Error(`INSUFFICIENT_STOCK:${prod.name}`);
-            }
-            const newStock = prod.stockQty - item.quantity;
-            await tx
-              .update(products)
-              .set({
-                stockQty: newStock,
-                soldQty: prod.soldQty + item.quantity,
-                active: newStock > 0,
-                updatedAt: new Date(),
-              })
-              .where(eq(products.id, prod.id));
-
-            vitrineSyncItems.push({
-              sku: prod.sku,
-              name: prod.name,
-              inCatalog: prod.inCatalog,
-              stockQty: newStock,
-            });
-
-            await tx.insert(stockMovements).values({
-              productId: prod.id,
-              productName: prod.name,
-              type: 'venda_confirmada',
-              quantity: item.quantity,
-              previousStock: prod.stockQty,
-              newStock,
-              reason: `Baixa automática — Confirmação de pagamento #${existing.orderCode}`,
-              orderId: existing.id,
-              createdByEmail: req.dbUser?.email || 'admin',
-            });
-          }
-          nextStockDeducted = true;
-        }
 
         if (payDelta === 0) {
           const settledFromPartial =
@@ -3137,8 +3295,12 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
         .returning();
 
       const pixTag = bankBalanceUpdate ? ` ${formatPixAutoTag(bankBalanceUpdate.delta)}` : '';
+      const cashTag = cashBalanceUpdate ? ` ${formatCashAutoTag(cashBalanceUpdate.delta)}` : '';
       const pixNote = bankBalanceUpdate
         ? ` Saldo Pix em conta ${bankBalanceUpdate.delta >= 0 ? '+' : '-'}${formatBRL(Math.abs(bankBalanceUpdate.delta))}.`
+        : '';
+      const cashNote = cashBalanceUpdate
+        ? ` Dinheiro em espécie ${cashBalanceUpdate.delta >= 0 ? '+' : '-'}${formatBRL(Math.abs(cashBalanceUpdate.delta))}.`
         : '';
 
       await tx.insert(orderStatusHistory).values({
@@ -3153,10 +3315,10 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
           (payDelta > 0
             ? `Recebimento registrado: ${formatBRL(payDelta)}${receiptHistoryExtra} (restante: ${formatBRL(nextRemainingAmount)}).`
             : `Atualizado para status "${nextStatus}" (pagamento: "${nextPaymentStatus}" · ${resolvedPaymentMethod}).`)
-        }${pixNote}${pixTag}`,
+        }${pixNote}${cashNote}${pixTag}${cashTag}`,
       });
 
-      return { updated, vitrineSyncItems, bankBalanceUpdate };
+      return { updated, vitrineSyncItems, bankBalanceUpdate, cashBalanceUpdate };
     });
 
     const syncRes = await syncVitrineStock(txResult.vitrineSyncItems);
@@ -3164,6 +3326,7 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
     res.json({
       order: hydrated,
       bankBalanceUpdate: txResult.bankBalanceUpdate,
+      cashBalanceUpdate: txResult.cashBalanceUpdate,
       vitrineSyncedCount: syncRes.updated,
     });
   } catch (error: unknown) {
@@ -3174,7 +3337,7 @@ app.patch('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente',
     if (msg.startsWith('INSUFFICIENT_STOCK:')) {
       const pName = msg.split(':')[1];
       return res.status(400).json({
-        error: `Estoque insuficiente para "${pName}" ao confirmar pagamento.`,
+        error: `Estoque insuficiente para "${pName}" ao confirmar venda.`,
       });
     }
     if (msg.startsWith('SPLIT_MISMATCH:')) {
@@ -3253,12 +3416,15 @@ app.delete('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente'
       }
 
       const prevAutoPix = await getOrderAutoPixNetCreditedTx(tx, existing.id);
+      const prevAutoCash = await getOrderAutoCashNetCreditedTx(tx, existing.id);
       const bankBalanceUpdate =
         prevAutoPix > 0 ? await adjustBankBalanceTx(tx, -prevAutoPix) : null;
+      const cashBalanceUpdate =
+        prevAutoCash > 0 ? await adjustCashBalanceTx(tx, -prevAutoCash) : null;
 
       await tx.delete(financialEntries).where(eq(financialEntries.orderId, existing.id));
       await tx.delete(orders).where(eq(orders.id, existing.id));
-      return { vitrineSyncItems, bankBalanceUpdate };
+      return { vitrineSyncItems, bankBalanceUpdate, cashBalanceUpdate };
     });
 
     const syncRes = await syncVitrineStock(txResult.vitrineSyncItems);
@@ -3266,6 +3432,7 @@ app.delete('/api/admin/orders/:id', requireAuth, requireRole(['admin', 'gerente'
       ok: true,
       deletedId: orderId,
       bankBalanceUpdate: txResult.bankBalanceUpdate,
+      cashBalanceUpdate: txResult.cashBalanceUpdate,
       vitrineSyncedCount: syncRes.updated,
     });
   } catch (error: unknown) {
@@ -3469,6 +3636,7 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
     const grossProfit = settledRevenues - productCosts;
     const netProfit = grossProfit - expenses;
     const bankBalance = toNum(settingsRows[0]?.bankBalance ?? 0);
+    const cashBalance = toNum(settingsRows[0]?.cashBalance ?? 0);
 
     res.json({
       summary: {
@@ -3479,6 +3647,7 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
         netProfit,
         accountsReceivable,
         bankBalance,
+        cashBalance,
       },
       entries: filteredEntries.map((e) => ({
         ...e,
@@ -3495,9 +3664,17 @@ app.get('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']), 
 
 app.patch('/api/admin/financial/bank-balance', requireAuth, requireRole(['admin', 'gerente']), async (req, res) => {
   try {
-    const raw = Number((req.body as { bankBalance?: number }).bankBalance);
-    if (!Number.isFinite(raw)) {
-      return res.status(400).json({ error: 'Informe um valor numérico válido para a conta.' });
+    const body = req.body as { bankBalance?: number; cashBalance?: number };
+    const hasBank = body.bankBalance !== undefined;
+    const hasCash = body.cashBalance !== undefined;
+    if (!hasBank && !hasCash) {
+      return res.status(400).json({ error: 'Informe um valor numérico válido.' });
+    }
+
+    const nextBank = hasBank ? Number(body.bankBalance) : undefined;
+    const nextCash = hasCash ? Number(body.cashBalance) : undefined;
+    if ((nextBank !== undefined && !Number.isFinite(nextBank)) || (nextCash !== undefined && !Number.isFinite(nextCash))) {
+      return res.status(400).json({ error: 'Informe um valor numérico válido para o saldo.' });
     }
 
     const rows = await db.select().from(storeSettings).limit(1);
@@ -3505,21 +3682,34 @@ app.patch('/api/admin/financial/bank-balance', requireAuth, requireRole(['admin'
     if (!existing) {
       const [created] = await db
         .insert(storeSettings)
-        .values({ bankBalance: raw.toFixed(2) })
+        .values({
+          bankBalance: (nextBank ?? 0).toFixed(2),
+          cashBalance: (nextCash ?? 0).toFixed(2),
+        })
         .returning();
-      return res.json({ bankBalance: toNum(created.bankBalance) });
+      return res.json({
+        bankBalance: toNum(created.bankBalance),
+        cashBalance: toNum(created.cashBalance),
+      });
     }
 
     const [updated] = await db
       .update(storeSettings)
-      .set({ bankBalance: raw.toFixed(2), updatedAt: new Date() })
+      .set({
+        ...(nextBank !== undefined ? { bankBalance: nextBank.toFixed(2) } : {}),
+        ...(nextCash !== undefined ? { cashBalance: nextCash.toFixed(2) } : {}),
+        updatedAt: new Date(),
+      })
       .where(eq(storeSettings.id, existing.id))
       .returning();
 
-    res.json({ bankBalance: toNum(updated.bankBalance) });
+    res.json({
+      bankBalance: toNum(updated.bankBalance),
+      cashBalance: toNum(updated.cashBalance),
+    });
   } catch (error) {
     console.error('Failed to update bank balance:', error);
-    res.status(500).json({ error: 'Erro ao atualizar valor em conta.' });
+    res.status(500).json({ error: 'Erro ao atualizar saldo em conta.' });
   }
 });
 
@@ -3560,11 +3750,17 @@ app.post('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']),
         .returning();
 
       let bankBalanceUpdate: BankBalanceUpdateInfo | null = null;
-      if (finalStatus === 'liquidado' && isPixPaymentMethod(finalMethod) && type !== 'a_receber') {
-        bankBalanceUpdate = await adjustBankBalanceTx(tx, type === 'receita' ? amt : -amt);
+      let cashBalanceUpdate: BankBalanceUpdateInfo | null = null;
+      if (finalStatus === 'liquidado' && type !== 'a_receber') {
+        const delta = type === 'receita' ? amt : -amt;
+        if (isPixPaymentMethod(finalMethod)) {
+          bankBalanceUpdate = await adjustBankBalanceTx(tx, delta);
+        } else if (isCashPaymentMethod(finalMethod)) {
+          cashBalanceUpdate = await adjustCashBalanceTx(tx, delta);
+        }
       }
 
-      return { created, bankBalanceUpdate };
+      return { created, bankBalanceUpdate, cashBalanceUpdate };
     });
 
     res.status(201).json({
@@ -3575,6 +3771,7 @@ app.post('/api/admin/financial', requireAuth, requireRole(['admin', 'gerente']),
         createdAt: txRes.created.createdAt.toISOString(),
       },
       bankBalanceUpdate: txRes.bankBalanceUpdate,
+      cashBalanceUpdate: txRes.cashBalanceUpdate,
     });
   } catch (error) {
     console.error('Failed to create financial entry:', error);
@@ -3601,22 +3798,23 @@ app.patch('/api/admin/financial/:id', requireAuth, requireRole(['admin', 'gerent
         .update(financialEntries)
         .set({
           status,
-          ...(status === 'liquidado' ? { type: 'receita' } : {}),
+          ...(status === 'liquidado' && existing.type === 'a_receber' ? { type: 'receita' } : {}),
         })
         .where(eq(financialEntries.id, id))
         .returning();
 
       let bankBalanceUpdate: BankBalanceUpdateInfo | null = null;
-      if (
-        !existing.orderId &&
-        existing.status !== 'liquidado' &&
-        status === 'liquidado' &&
-        isPixPaymentMethod(existing.paymentMethod)
-      ) {
-        bankBalanceUpdate = await adjustBankBalanceTx(tx, toNum(existing.amount));
+      let cashBalanceUpdate: BankBalanceUpdateInfo | null = null;
+      if (!existing.orderId && existing.status !== 'liquidado' && status === 'liquidado') {
+        const delta = existing.type === 'despesa' ? -toNum(existing.amount) : toNum(existing.amount);
+        if (isPixPaymentMethod(existing.paymentMethod)) {
+          bankBalanceUpdate = await adjustBankBalanceTx(tx, delta);
+        } else if (isCashPaymentMethod(existing.paymentMethod)) {
+          cashBalanceUpdate = await adjustCashBalanceTx(tx, delta);
+        }
       }
 
-      return { updated, bankBalanceUpdate };
+      return { updated, bankBalanceUpdate, cashBalanceUpdate };
     });
 
     if (!txRes) return res.status(404).json({ error: 'Lançamento não encontrado.' });
@@ -3629,6 +3827,7 @@ app.patch('/api/admin/financial/:id', requireAuth, requireRole(['admin', 'gerent
         createdAt: txRes.updated.createdAt.toISOString(),
       },
       bankBalanceUpdate: txRes.bankBalanceUpdate,
+      cashBalanceUpdate: txRes.cashBalanceUpdate,
     });
   } catch (error) {
     console.error('Failed to update financial entry:', error);
@@ -3944,9 +4143,159 @@ app.get('/api/admin/reports', requireAuth, requireRole(['admin', 'gerente']), as
   }
 });
 
+app.get('/api/admin/reports/full-export', requireAuth, requireRole(['admin', 'gerente']), async (_req, res) => {
+  try {
+    await ensureInitialCatalogSeed();
+    const [
+      productRows,
+      movementRows,
+      orderRows,
+      customerRows,
+      finRows,
+      invRows,
+      settingsRows,
+    ] = await Promise.all([
+      db.select().from(products).orderBy(products.name),
+      db.select().from(stockMovements).orderBy(desc(stockMovements.createdAt), desc(stockMovements.id)),
+      db.select().from(orders).orderBy(desc(orders.saleDate), desc(orders.id)),
+      db.select().from(customers).orderBy(customers.name),
+      db.select().from(financialEntries).orderBy(desc(financialEntries.dueDate), desc(financialEntries.id)),
+      db.select().from(investments).orderBy(desc(investments.investmentDate), desc(investments.id)),
+      db.select().from(storeSettings).limit(1),
+    ]);
+
+    const hydratedOrders = await hydrateOrders(orderRows);
+    const settings = settingsRows[0];
+
+    const customerExports = customerRows.map((c) => {
+      const custOrders = orderRows.filter(
+        (o) =>
+          o.customerId === c.id ||
+          (c.phone && o.customerPhone === c.phone) ||
+          o.customerName.trim().toLowerCase() === c.name.trim().toLowerCase()
+      );
+      const validOrders = custOrders.filter(
+        (o) => o.status !== 'cancelado' && o.status !== 'aguardando_confirmacao'
+      );
+      const paidOrders = validOrders.filter((o) => o.paymentStatus === 'pago');
+      const liveTotalSpent = validOrders.reduce((acc, o) => acc + toNum(o.totalAmount), 0);
+      const pendingBalance = validOrders.reduce((acc, o) => acc + toNum(o.remainingAmount), 0);
+      const totalSpent = validOrders.length > 0 ? liveTotalSpent : toNum(c.historicalTotalSpent);
+      const ordersCount = Math.max(c.historicalPurchasesCount, custOrders.length);
+      const latestOrder = validOrders[0] || custOrders[0] || null;
+      const lastPurchaseAt = latestOrder
+        ? latestOrder.saleDate || latestOrder.createdAt.toISOString().slice(0, 10)
+        : c.lastPurchaseDate || null;
+      return {
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        preferences: c.preferences,
+        notes: c.notes,
+        ordersCount,
+        paidOrdersCount: paidOrders.length,
+        totalSpent,
+        pendingBalance,
+        lastPurchaseAt,
+        createdAt: c.createdAt.toISOString(),
+      };
+    });
+
+    const registeredOrders = hydratedOrders.filter(
+      (o) => o.status !== 'cancelado' && o.status !== 'aguardando_confirmacao'
+    );
+    const stockCostTotal = productRows.reduce(
+      (acc, p) => acc + p.stockQty * toNum(p.costPrice),
+      0
+    );
+    const stockSaleTotal = productRows.reduce(
+      (acc, p) => acc + p.stockQty * toNum(p.salePrice),
+      0
+    );
+    const openReceivables =
+      registeredOrders.reduce((acc, o) => acc + o.remainingAmount, 0) +
+      finRows
+        .filter((e) => e.type === 'a_receber' && e.status === 'pendente' && !e.orderId)
+        .reduce((acc, e) => acc + toNum(e.amount), 0);
+    const totalInvested = invRows.reduce((acc, r) => acc + toNum(r.totalAmount), 0);
+
+    res.json({
+      exportedAt: new Date().toISOString(),
+      storeSettings: settings
+        ? {
+            storeName: settings.storeName,
+            whatsappNumber: settings.whatsappNumber,
+            bankBalance: toNum(settings.bankBalance),
+            cashBalance: toNum(settings.cashBalance),
+          }
+        : {
+            storeName: 'WH Store',
+            whatsappNumber: '',
+            bankBalance: 0,
+            cashBalance: 0,
+          },
+      summary: {
+        productsCount: productRows.length,
+        totalUnitsInStock: productRows.reduce((acc, p) => acc + p.stockQty, 0),
+        stockCostTotal,
+        stockSaleTotal,
+        registeredSalesCount: registeredOrders.length,
+        totalRevenue: registeredOrders.reduce((acc, o) => acc + o.totalAmount, 0),
+        totalProfit: registeredOrders.reduce((acc, o) => acc + o.estimatedProfit, 0),
+        openReceivables,
+        customersCount: customerExports.length,
+        totalInvested,
+      },
+      products: productRows.map((p) => {
+        const costPrice = toNum(p.costPrice);
+        const suggestedPrice = toNum(p.suggestedPrice);
+        const salePrice = toNum(p.salePrice);
+        const unitProfit = Number((salePrice - costPrice).toFixed(2));
+        const marginPercent =
+          salePrice > 0 ? Number((((salePrice - costPrice) / salePrice) * 100).toFixed(1)) : 0;
+        return {
+          ...p,
+          costPrice,
+          suggestedPrice,
+          salePrice,
+          unitProfit,
+          marginPercent,
+          createdAt: p.createdAt.toISOString(),
+          updatedAt: p.updatedAt.toISOString(),
+        };
+      }),
+      stockMovements: movementRows.map((m) => ({
+        ...m,
+        createdAt: m.createdAt.toISOString(),
+      })),
+      orders: hydratedOrders,
+      customers: customerExports,
+      financialEntries: finRows.map((e) => ({
+        ...e,
+        amount: toNum(e.amount),
+        costAmount: toNum(e.costAmount),
+        createdAt: e.createdAt.toISOString(),
+      })),
+      investments: invRows.map((r) => ({
+        ...r,
+        totalAmount: toNum(r.totalAmount),
+        installmentAmount: toNum(r.installmentAmount),
+        installmentsPeriod: getInvestmentDisplayPeriod(r),
+        createdAt: r.createdAt.toISOString(),
+      })),
+      monthlyInstallments: buildMonthlyInvestmentForecast(invRows),
+    });
+  } catch (error) {
+    console.error('Failed to generate full system export:', error);
+    res.status(500).json({ error: 'Erro ao exportar backup completo do sistema.' });
+  }
+});
+
 // ======================= VITE / STATIC SERVING =======================
 
 async function startServer() {
+  await ensureSchemaExtensions();
+  await ensureInitialCatalogSeed();
   const isProdRuntime =
     process.env.NODE_ENV === 'production' ||
     process.env.npm_lifecycle_event === 'start';

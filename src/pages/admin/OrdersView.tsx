@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, CreditCard, Plus, RotateCcw, Search, Trash2, UserCheck, X } from 'lucide-react';
+import { CheckCircle2, CreditCard, Gift, Plus, RotateCcw, Search, Trash2, UserCheck, X } from 'lucide-react';
 import {
   ModalTransition,
   TableSkeleton,
   TopProgressBar,
 } from '../../components/admin/MotionPrimitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
+import {
+  isChristmasGiftProductName,
+  isDecemberPromotionActive,
+} from '../../lib/christmasGift.ts';
 import {
   CREDIT_CARD_INSTALLMENT_RATES,
   type PaymentSplitInput,
@@ -45,6 +49,7 @@ const STATUS_TABS = [
 
 const MONTH_OPTIONS = [
   { id: 'all', label: 'Todos os Meses' },
+  { id: '2026-12', label: 'Dezembro 2026' },
   { id: '2026-11', label: 'Novembro 2026' },
   { id: '2026-10', label: 'Outubro 2026' },
   { id: '2026-09', label: 'Setembro 2026' },
@@ -83,8 +88,11 @@ function parseSplitAmountNumber(raw: string): number {
   return Number.isFinite(num) && num > 0 ? Number(num.toFixed(2)) : 0;
 }
 
-function stripPixAutoMarker(note: string): string {
-  return (note || '').replace(/\s*\[PixAuto:[^\]]+\]/g, '').trim();
+function stripAutoBalanceMarkers(note: string): string {
+  return (note || '')
+    .replace(/\s*\[PixAuto:[^\]]+\]/g, '')
+    .replace(/\s*\[CashAuto:[^\]]+\]/g, '')
+    .trim();
 }
 
 function parsePercentValue(raw: string): number {
@@ -197,6 +205,14 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
   const [creatingOrder, setCreatingOrder] = useState(false);
 
   const availableProducts = useMemo(() => products.filter((p) => p.stockQty > 0), [products]);
+  const decemberPromoActive = isDecemberPromotionActive();
+  const stockedChristmasKit = useMemo(
+    () =>
+      decemberPromoActive
+        ? availableProducts.find((p) => isChristmasGiftProductName(p.name)) || null
+        : null,
+    [decemberPromoActive, availableProducts]
+  );
 
   useEffect(() => {
     setStatusFilter(
@@ -373,15 +389,27 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     });
   }, [receivePaymentMethodInput, receiveSplits, selectedOrder?.remainingAmount]);
 
-  const showBankBalanceToast = useCallback(
-    (bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null) => {
-      if (!bankBalanceUpdate) return;
-      const sign = bankBalanceUpdate.delta >= 0 ? '+' : '-';
-      setPixNotice(
-        `Valor em Conta (Pix) atualizado automaticamente (${sign}${formatBRL(
-          Math.abs(bankBalanceUpdate.delta)
-        )} → Saldo atual: ${formatBRL(bankBalanceUpdate.newBalance)}).`
-      );
+  const showBalanceUpdatesToast = useCallback(
+    (
+      bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null,
+      cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null
+    ) => {
+      const parts: string[] = [];
+      if (bankBalanceUpdate) {
+        const sign = bankBalanceUpdate.delta >= 0 ? '+' : '-';
+        parts.push(
+          `Pix em Conta (${sign}${formatBRL(Math.abs(bankBalanceUpdate.delta))} → ${formatBRL(bankBalanceUpdate.newBalance)})`
+        );
+      }
+      if (cashBalanceUpdate) {
+        const sign = cashBalanceUpdate.delta >= 0 ? '+' : '-';
+        parts.push(
+          `Dinheiro em Espécie (${sign}${formatBRL(Math.abs(cashBalanceUpdate.delta))} → ${formatBRL(cashBalanceUpdate.newBalance)})`
+        );
+      }
+      if (parts.length > 0) {
+        setPixNotice(`Saldo atualizado automaticamente: ${parts.join(' · ')}.`);
+      }
     },
     []
   );
@@ -449,6 +477,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
       const data = await apiFetch<{
         order: OrderRecord;
         bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+        cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
       }>(`/api/admin/orders/${selectedOrder.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
@@ -497,7 +526,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
           .then((p) => setProducts(p.products))
           .catch(() => undefined);
       }
-      showBankBalanceToast(data.bankBalanceUpdate);
+      showBalanceUpdatesToast(data.bankBalanceUpdate, data.cashBalanceUpdate);
       setSelectedOrder(data.order);
       setEditItems(data.order.items.map((it) => ({ productId: it.productId, quantity: it.quantity })));
       setReceiveAmountInput(
@@ -539,10 +568,11 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
         ok: boolean;
         deletedId: number;
         bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+        cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
       }>(`/api/admin/orders/${selectedOrder.id}`, {
         method: 'DELETE',
       });
-      showBankBalanceToast(res.bankBalanceUpdate);
+      showBalanceUpdatesToast(res.bankBalanceUpdate, res.cashBalanceUpdate);
       const deletedId = selectedOrder.id;
       const hadStockDeducted = selectedOrder.stockDeducted;
       setOrders((prev) => prev.filter((o) => o.id !== deletedId));
@@ -575,7 +605,9 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
     setNewPaidAmount('');
     setNewNotes('');
     setConfirmPaymentNow(true);
-    setNewItems(availableProducts[0] ? [{ productId: availableProducts[0].id, quantity: 1 }] : []);
+    const defaultProduct =
+      availableProducts.find((p) => !isChristmasGiftProductName(p.name)) || availableProducts[0];
+    setNewItems(defaultProduct ? [{ productId: defaultProduct.id, quantity: 1 }] : []);
     setModalError(null);
     setNewModalOpen(true);
   };
@@ -687,15 +719,19 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
             ? newSplitsResolved.formattedMethod
             : newPaymentMethod;
 
+      const itemsPayload: Array<{ productId: number; quantity: number }> =
+        newItems.map((it) => ({ ...it }));
+
       const res = await apiFetch<{
         order: OrderRecord;
         bankBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
+        cashBalanceUpdate?: { previousBalance: number; newBalance: number; delta: number } | null;
       }>('/api/admin/orders', {
         method: 'POST',
         body: JSON.stringify({
           customerName: newCustomerName,
           customerPhone: newCustomerPhone,
-          items: newItems,
+          items: itemsPayload,
           discount: newDiscountComputed.amount,
           couponDiscount: newDiscountComputed.couponLabel,
           shippingCost: Number(newShipping || 0),
@@ -717,7 +753,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
           notes: newNotes,
         }),
       });
-      showBankBalanceToast(res.bankBalanceUpdate);
+      showBalanceUpdatesToast(res.bankBalanceUpdate, res.cashBalanceUpdate);
       setNewModalOpen(false);
       await loadData();
     } catch (err) {
@@ -1141,7 +1177,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                   {selectedOrder.warrantyCodes || 'Sem código'}
                 </p>
                 <p className="text-zinc-600">
-                  {selectedOrder.stockDeducted ? 'Estoque baixado' : 'Aguardando quitação'}
+                  {selectedOrder.stockDeducted ? 'Estoque baixado' : 'Aguardando confirmação'}
                 </p>
               </div>
             </div>
@@ -1396,7 +1432,12 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                         <strong>{formatBRL(receiveSplitsResolved?.totalGrossPaid ?? 0)}</strong>
                         {(receiveSplitsResolved?.pixPaidAmount ?? 0) > 0 && (
                           <span className="text-emerald-700 font-semibold ml-2">
-                            (+{formatBRL(receiveSplitsResolved?.pixPaidAmount ?? 0)} no Pix)
+                            (+{formatBRL(receiveSplitsResolved?.pixPaidAmount ?? 0)} Pix)
+                          </span>
+                        )}
+                        {(receiveSplitsResolved?.cashPaidAmount ?? 0) > 0 && (
+                          <span className="text-amber-700 font-semibold ml-2">
+                            (+{formatBRL(receiveSplitsResolved?.cashPaidAmount ?? 0)} Espécie)
                           </span>
                         )}
                       </span>
@@ -1483,7 +1524,12 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                     </div>
                     {receivePaymentMethodInput === 'Pix' && Number(receiveAmountInput || 0) > 0 && (
                       <p className="text-[11px] text-emerald-700 font-medium">
-                        Este recebimento via Pix somará +{formatBRL(Number(receiveAmountInput || 0))} automaticamente no Valor em Conta.
+                        Este recebimento via Pix somará +{formatBRL(Number(receiveAmountInput || 0))} automaticamente no Valor em Conta (Pix).
+                      </p>
+                    )}
+                    {receivePaymentMethodInput === 'Dinheiro' && Number(receiveAmountInput || 0) > 0 && (
+                      <p className="text-[11px] text-emerald-700 font-medium">
+                        Este recebimento em Dinheiro somará +{formatBRL(Number(receiveAmountInput || 0))} automaticamente em Dinheiro em Espécie.
                       </p>
                     )}
                   </div>
@@ -1760,11 +1806,18 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                       {editSplitsResolved.totalCardFee > 0 &&
                         ` · Líq: ${formatBRL(editSplitsResolved.totalNetPaid)}`}
                     </span>
-                    {editSplitsResolved.pixPaidAmount > 0 && (
-                      <span className="text-emerald-700 font-medium">
-                        Parte em Pix ({formatBRL(editSplitsResolved.pixPaidAmount)}) atualiza o Valor em Conta.
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {editSplitsResolved.pixPaidAmount > 0 && (
+                        <span className="text-emerald-700 font-medium">
+                          Pix ({formatBRL(editSplitsResolved.pixPaidAmount)}) → Conta Pix
+                        </span>
+                      )}
+                      {editSplitsResolved.cashPaidAmount > 0 && (
+                        <span className="text-emerald-700 font-medium">
+                          Dinheiro ({formatBRL(editSplitsResolved.cashPaidAmount)}) → Espécie
+                        </span>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1932,7 +1985,9 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                       onClick={() => applyOrderUpdate('pago', 'pago')}
                       className="px-4 py-2 rounded-lg bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer"
                     >
-                      Quitar Tudo e Baixar Estoque
+                      {selectedOrder.stockDeducted
+                        ? 'Quitar Tudo (Marcar como Pago)'
+                        : 'Quitar Tudo e Baixar Estoque'}
                     </button>
                   )}
 
@@ -1999,7 +2054,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                       className="p-3 rounded-lg bg-zinc-50 border border-zinc-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
                     >
                       <div>
-                        <p className="font-medium text-zinc-900">{stripPixAutoMarker(h.note)}</p>
+                        <p className="font-medium text-zinc-900">{stripAutoBalanceMarkers(h.note)}</p>
                         <p className="text-zinc-500">Por {h.changedByEmail}</p>
                       </div>
                       <span className="font-mono text-[11px] text-zinc-500 shrink-0">
@@ -2185,6 +2240,38 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 ))}
               </div>
             )}
+            {decemberPromoActive && stockedChristmasKit && (
+              <div className="p-2.5 rounded-lg bg-amber-50/80 border border-amber-200/80 flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-amber-950 min-w-0">
+                  <Gift className="h-4 w-4 text-amber-600 shrink-0" />
+                  <span className="truncate">
+                    <strong>{stockedChristmasKit.name}:</strong>{' '}
+                    {stockedChristmasKit.salePrice > 0
+                      ? formatBRL(stockedChristmasKit.salePrice)
+                      : 'Valor em aberto (defina no Estoque)'}{' '}
+                    · est: {stockedChristmasKit.stockQty}
+                  </span>
+                </div>
+                {newItems.some((it) => it.productId === stockedChristmasKit.id) ? (
+                  <span className="text-[11px] font-semibold text-emerald-700 shrink-0">
+                    Adicionado à venda
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewItems((prev) => [
+                        ...prev,
+                        { productId: stockedChristmasKit.id, quantity: 1 },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-950 text-white text-[11px] font-semibold hover:bg-zinc-800 cursor-pointer shrink-0"
+                  >
+                    + Incluir Kit
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -2310,7 +2397,17 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 ? `Pagamento via Pix: +${formatBRL(newOrderGrossTotal)} será somado automaticamente ao Valor em Conta (Pix).`
                 : Number(newPaidAmount || 0) > 0
                   ? `Entrada via Pix: +${formatBRL(Math.min(newOrderGrossTotal, Number(newPaidAmount || 0)))} será somado automaticamente ao Valor em Conta (Pix).`
-                  : 'Quando o pagamento em Pix for confirmado, o Valor em Conta será atualizado automaticamente.'}
+                  : 'Quando o pagamento em Pix for confirmado, o Valor em Conta (Pix) será atualizado automaticamente.'}
+            </div>
+          )}
+
+          {newPaymentMethod === 'Dinheiro' && newOrderGrossTotal > 0 && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200/80 text-[11px] text-emerald-800">
+              {confirmPaymentNow
+                ? `Pagamento em Dinheiro: +${formatBRL(newOrderGrossTotal)} será somado automaticamente em Dinheiro em Espécie.`
+                : Number(newPaidAmount || 0) > 0
+                  ? `Entrada em Dinheiro: +${formatBRL(Math.min(newOrderGrossTotal, Number(newPaidAmount || 0)))} será somado automaticamente em Dinheiro em Espécie.`
+                  : 'Quando o pagamento em Dinheiro for confirmado, o saldo de Dinheiro em Espécie será atualizado automaticamente.'}
             </div>
           )}
 
@@ -2322,7 +2419,7 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                     Dividir Pagamento (ex: Dinheiro + Pix)
                   </p>
                   <p className="text-[11px] text-zinc-500">
-                    Informe quanto o cliente pagou em cada forma. O valor no Pix atualiza o saldo em conta automaticamente.
+                    O valor em Pix vai automaticamente para Valor em Conta e o Dinheiro vai para Dinheiro em Espécie.
                   </p>
                 </div>
                 <button
@@ -2466,11 +2563,18 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                     {newSplitsResolved.totalCardFee > 0 &&
                       ` · Líq: ${formatBRL(newSplitsResolved.totalNetPaid)}`}
                   </span>
-                  {newSplitsResolved.pixPaidAmount > 0 && (
-                    <span className="text-emerald-700 font-medium">
-                      +{formatBRL(newSplitsResolved.pixPaidAmount)} irá para Valor em Conta (Pix)
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {newSplitsResolved.pixPaidAmount > 0 && (
+                      <span className="text-emerald-700 font-medium">
+                        +{formatBRL(newSplitsResolved.pixPaidAmount)} → Conta (Pix)
+                      </span>
+                    )}
+                    {newSplitsResolved.cashPaidAmount > 0 && (
+                      <span className="text-emerald-700 font-medium">
+                        +{formatBRL(newSplitsResolved.cashPaidAmount)} → Espécie
+                      </span>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -2578,8 +2682,11 @@ export function OrdersView({ initialStatusFilter = 'all' }: OrdersViewProps) {
                 checked={confirmPaymentNow}
                 onChange={(e) => setConfirmPaymentNow(e.target.checked)}
               />
-              Pagamento integral confirmado (baixa automática de estoque e receita agora)
+              Pagamento integral confirmado (receita recebida agora)
             </label>
+            <p className="text-[11px] text-zinc-500">
+              O estoque e a Vitrine são atualizados automaticamente ao salvar a venda (inclusive no fiado).
+            </p>
 
             {!confirmPaymentNow && newPaymentMethod !== MIXED_PAYMENT_OPTION && (
               <div className="space-y-1">

@@ -115,9 +115,15 @@ export const ProductCard: React.FC<ProductCardProps> = ({
 
           {/* Price & Installments */}
           <div className="mb-1.5 sm:mb-2 min-h-[28px] sm:min-h-[38px] flex flex-col justify-center">
-            <span className="text-xs sm:text-base font-bold text-black tracking-tight leading-tight">
-              {formatCurrency(product.price)}
-            </span>
+            {product.price > 0 ? (
+              <span className="text-xs sm:text-base font-bold text-black tracking-tight leading-tight">
+                {formatCurrency(product.price)}
+              </span>
+            ) : (
+              <span className="text-xs sm:text-sm font-semibold text-amber-700 tracking-tight leading-tight">
+                Valor a definir
+              </span>
+            )}
             {product.price > 200 ? (
               <p className="text-[9px] sm:text-[11px] text-neutral-500 font-normal leading-tight mt-0.5 truncate">
                 ou 3x de {formatCurrency(product.price / 3)} s/ juros

@@ -174,6 +174,7 @@ export const storeSettings = pgTable('store_settings', {
   whatsappNumber: text('whatsapp_number').notNull().default('5581989947016'),
   storeName: text('store_name').notNull().default('WH Store'),
   bankBalance: numeric('bank_balance', { precision: 12, scale: 2 }).notNull().default('0'),
+  cashBalance: numeric('cash_balance', { precision: 12, scale: 2 }).notNull().default('0'),
   adminPasswordHash: text('admin_password_hash').notNull().default(''),
   authorizedEmails: text('authorized_emails')
     .notNull()

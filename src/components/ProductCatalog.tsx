@@ -50,11 +50,11 @@ function updateDocumentProductMeta(product: Product | null): void {
     return;
   }
 
-  const priceText = formatCurrency(product.price);
+  const priceText = product.price > 0 ? formatCurrency(product.price) : 'Valor a definir';
   const title = `${product.name} (${priceText}) | WH Store`;
   const description =
     product.description?.trim() ||
-    `${product.name} em ${product.category} por ${priceText} na WH Store Joias & Acessórios.`;
+    `${product.name} em ${product.category} (${priceText}) na WH Store Joias & Acessórios.`;
   const image = product.image?.trim() || DEFAULT_STORE_LOGO;
 
   document.title = title;
@@ -380,8 +380,9 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
       typeof window !== 'undefined'
         ? buildProductShareUrl(window.location.origin, product, products)
         : '';
+    const priceLabel = product.price > 0 ? formatCurrency(product.price) : 'Valor a definir';
     const shareTitle = `${product.name} | WH Store`;
-    const shareText = `${product.name} — ${formatCurrency(product.price)} na WH Store Joias & Acessórios. Confira fotos e detalhes da peça:`;
+    const shareText = `${product.name} — ${priceLabel} na WH Store Joias & Acessórios. Confira fotos e detalhes da peça:`;
 
     if (typeof navigator !== 'undefined' && navigator.share) {
       try {
@@ -413,10 +414,11 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
   const getWhatsAppProductHref = (product: Product) => {
     const cleanNumber = whatsappNumber.replace(/\D/g, '');
     const isOut = product.inStock === false;
+    const priceLabel = product.price > 0 ? formatCurrency(product.price) : 'Valor a definir';
     const message = encodeURIComponent(
       isOut
-        ? `Olá! Vi na vitrine da WH Store que a joia "${product.name}" (${formatCurrency(product.price)}) está esgotada no momento. Gostaria de saber quando haverá reposição ou se é possível encomendar!`
-        : `Olá! Tenho interesse na joia "${product.name}" (${formatCurrency(product.price)}). Poderia me passar mais detalhes e disponibilidade?`
+        ? `Olá! Vi na vitrine da WH Store que a joia "${product.name}" (${priceLabel}) está esgotada no momento. Gostaria de saber quando haverá reposição ou se é possível encomendar!`
+        : `Olá! Tenho interesse na joia "${product.name}" (${priceLabel}). Poderia me passar mais detalhes e disponibilidade?`
     );
     return `https://wa.me/${cleanNumber}?text=${message}`;
   };
@@ -875,9 +877,15 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
 
                   <div className="mb-3">
                     <div className="flex items-baseline gap-2">
-                      <span className="text-xl sm:text-2xl font-bold text-black">
-                        {formatCurrency(quickViewProduct.price)}
-                      </span>
+                      {quickViewProduct.price > 0 ? (
+                        <span className="text-xl sm:text-2xl font-bold text-black">
+                          {formatCurrency(quickViewProduct.price)}
+                        </span>
+                      ) : (
+                        <span className="text-lg sm:text-xl font-semibold text-amber-700">
+                          Valor a definir
+                        </span>
+                      )}
                       {quickViewProduct.price >= 200 && (
                         <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-neutral-100 text-black border border-neutral-300">
                           Frete Grátis
@@ -987,7 +995,7 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
                               {comp.name}
                             </p>
                             <p className="text-xs font-bold text-black">
-                              {formatCurrency(comp.price)}
+                              {comp.price > 0 ? formatCurrency(comp.price) : 'Valor a definir'}
                             </p>
                           </div>
                         </div>

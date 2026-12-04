@@ -52,6 +52,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     (acc, curr) => acc + curr.product.price * curr.quantity,
     0
   );
+  const hasOpenPriceItems = items.some((curr) => curr.product.price <= 0);
 
   const freeShippingThreshold = 200;
   const hasFreeShipping = totalPrice >= freeShippingThreshold;
@@ -82,7 +83,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     items.forEach((item, index) => {
       const subtotal = item.product.price * item.quantity;
       message += `• ${item.quantity}x ${item.product.name}\n`;
-      message += `  Preço: ${formatCurrency(item.product.price)} (Subtotal: ${formatCurrency(subtotal)})\n`;
+      if (item.product.price > 0) {
+        message += `  Preço: ${formatCurrency(item.product.price)} (Subtotal: ${formatCurrency(subtotal)})\n`;
+      } else {
+        message += `  Valor: A definir (confirmar com a loja)\n`;
+      }
       if (item.product.category) {
         message += `  Cat: ${item.product.category}\n`;
       }
@@ -93,7 +98,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
     message += `\n──────────────────────\n`;
     message += `*Total de peças:* ${totalItemsCount} ${totalItemsCount === 1 ? 'item' : 'itens'}\n`;
-    message += `*VALOR TOTAL:* ${formatCurrency(totalPrice)}\n`;
+    message += `*VALOR TOTAL:* ${formatCurrency(totalPrice)}${
+      hasOpenPriceItems ? ' (+ item com valor a definir)' : ''
+    }\n`;
     if (hasFreeShipping) {
       message += `🚚 *FRETE GRÁTIS APLICADO (Pedido acima de R$ 200)*\n`;
     }
@@ -362,9 +369,15 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <h4 className="text-xs sm:text-sm font-medium text-black truncate">
                         {item.product.name}
                       </h4>
-                      <p className="text-xs sm:text-sm font-bold text-black mt-0.5">
-                        {formatCurrency(item.product.price)}
-                      </p>
+                      {item.product.price > 0 ? (
+                        <p className="text-xs sm:text-sm font-bold text-black mt-0.5">
+                          {formatCurrency(item.product.price)}
+                        </p>
+                      ) : (
+                        <p className="text-xs sm:text-sm font-semibold text-amber-700 mt-0.5">
+                          Valor a definir
+                        </p>
+                      )}
 
                       <div className="flex items-center gap-2.5 mt-1.5">
                         <div className="flex items-center border border-neutral-300 rounded-lg bg-neutral-50 overflow-hidden">
@@ -473,9 +486,16 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <span className="font-serif font-bold text-black text-sm sm:text-base">
                     Total
                   </span>
-                  <span className="text-xl sm:text-2xl font-extrabold text-black tracking-tight">
-                    {formatCurrency(totalPrice)}
-                  </span>
+                  <div className="text-right">
+                    <span className="text-xl sm:text-2xl font-extrabold text-black tracking-tight">
+                      {formatCurrency(totalPrice)}
+                    </span>
+                    {hasOpenPriceItems && (
+                      <p className="text-[11px] font-medium text-amber-700">
+                        + item com valor a definir
+                      </p>
+                    )}
+                  </div>
                 </div>
                 {hasFreeShipping && (
                   <div className="flex items-center gap-1 text-[11px] text-emerald-700 font-semibold pt-1">

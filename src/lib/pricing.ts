@@ -427,6 +427,7 @@ export interface ResolvedPaymentSplit {
   feePercent: number;
   installments: number;
   isPix: boolean;
+  isCash: boolean;
   isCreditCard: boolean;
 }
 
@@ -437,6 +438,7 @@ export interface ResolvedOrderPayments {
   totalNetPaid: number;
   totalCardFee: number;
   pixPaidAmount: number;
+  cashPaidAmount: number;
 }
 
 function formatBRLInline(value: number): string {
@@ -456,6 +458,22 @@ export function isPixPaymentMethod(paymentMethod: string | undefined | null): bo
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
   return norm === 'pix' || /^pix(\s|\(|$)/.test(norm);
+}
+
+export function isCashPaymentMethod(paymentMethod: string | undefined | null): boolean {
+  const raw = (paymentMethod || '').trim();
+  if (!raw || raw.includes('+')) return false;
+  const norm = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return (
+    norm === 'dinheiro' ||
+    norm === 'especie' ||
+    norm === 'em especie' ||
+    /^dinheiro(\s|\(|$)/.test(norm) ||
+    /^(em\s+)?especie(\s|\(|$)/.test(norm)
+  );
 }
 
 export function parseFormattedPaymentSplits(
@@ -543,6 +561,7 @@ export function resolveOrderPaymentSplits(params: {
           feePercent: breakdown.feePercent,
           installments: inst,
           isPix: false,
+          isCash: false,
           isCreditCard: true,
         };
       }
@@ -554,6 +573,7 @@ export function resolveOrderPaymentSplits(params: {
         feePercent: 0,
         installments: 1,
         isPix: isPixPaymentMethod(rawMethod),
+        isCash: isCashPaymentMethod(rawMethod),
         isCreditCard: false,
       };
     });
@@ -573,6 +593,12 @@ export function resolveOrderPaymentSplits(params: {
         .reduce((sum, s) => sum + s.netAmount, 0)
         .toFixed(2)
     );
+    const cashPaidAmount = Number(
+      resolved
+        .filter((s) => s.isCash)
+        .reduce((sum, s) => sum + s.netAmount, 0)
+        .toFixed(2)
+    );
 
     return {
       splits: resolved,
@@ -581,6 +607,7 @@ export function resolveOrderPaymentSplits(params: {
       totalNetPaid,
       totalCardFee,
       pixPaidAmount,
+      cashPaidAmount,
     };
   }
 
@@ -613,6 +640,7 @@ export function resolveOrderPaymentSplits(params: {
       feePercent: feePct,
       installments: inst,
       isPix: false,
+      isCash: false,
       isCreditCard: true,
     };
     return {
@@ -622,10 +650,12 @@ export function resolveOrderPaymentSplits(params: {
       totalNetPaid: singleSplit.netAmount,
       totalCardFee: singleSplit.feeAmount,
       pixPaidAmount: 0,
+      cashPaidAmount: 0,
     };
   }
 
   const pixFlag = isPixPaymentMethod(rawMethod);
+  const cashFlag = isCashPaymentMethod(rawMethod);
   const singleSplit: ResolvedPaymentSplit = {
     method: rawMethod,
     grossAmount: grossTotal,
@@ -634,6 +664,7 @@ export function resolveOrderPaymentSplits(params: {
     feePercent: 0,
     installments: 1,
     isPix: pixFlag,
+    isCash: cashFlag,
     isCreditCard: false,
   };
   return {
@@ -643,5 +674,6 @@ export function resolveOrderPaymentSplits(params: {
     totalNetPaid: grossTotal,
     totalCardFee: 0,
     pixPaidAmount: pixFlag ? grossTotal : 0,
+    cashPaidAmount: cashFlag ? grossTotal : 0,
   };
 }

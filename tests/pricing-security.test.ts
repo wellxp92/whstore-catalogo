@@ -10,6 +10,7 @@ import {
   formatInstallmentsPeriod,
   formatMixedPaymentMethod,
   getDefaultCreditFirstBillMonth,
+  isCashPaymentMethod,
   isPixPaymentMethod,
   normalizeCardFeePercent,
   parseCardFeePercent,
@@ -18,6 +19,12 @@ import {
   resolveInvestmentInstallments,
   resolveOrderPaymentSplits,
 } from '../src/lib/pricing.ts';
+import {
+  CHRISTMAS_GIFT_NAME,
+  CHRISTMAS_GIFT_SKU,
+  isChristmasGiftProductName,
+  isDecemberPromotionActive,
+} from '../src/lib/christmasGift.ts';
 import { PDF_INVESTMENTS, PDF_MONTHLY_INSTALLMENTS } from '../src/db/importRealData.ts';
 import {
   checkAuthRateLimit,
@@ -354,11 +361,14 @@ test('resolveOrderPaymentSplits handles Dinheiro + Pix split and computes exact 
   assert.equal(resolved.totalNetPaid, 180);
   assert.equal(resolved.totalCardFee, 0);
   assert.equal(resolved.pixPaidAmount, 110);
+  assert.equal(resolved.cashPaidAmount, 70);
   assert.equal(resolved.splits.length, 2);
   assert.equal(resolved.splits[0].isPix, false);
+  assert.equal(resolved.splits[0].isCash, true);
   assert.equal(resolved.splits[1].isPix, true);
+  assert.equal(resolved.splits[1].isCash, false);
 
-  // Round-trip parse of formatted string preserves splits and Pix total
+  // Round-trip parse of formatted string preserves splits and Pix/Cash totals
   const parsed = parseFormattedPaymentSplits(resolved.formattedMethod);
   assert.deepEqual(parsed, [
     { method: 'Dinheiro', amount: 70 },
@@ -370,7 +380,28 @@ test('resolveOrderPaymentSplits handles Dinheiro + Pix split and computes exact 
     paymentMethod: resolved.formattedMethod,
   });
   assert.equal(reResolved.pixPaidAmount, 110);
+  assert.equal(reResolved.cashPaidAmount, 70);
   assert.equal(reResolved.totalGrossPaid, 180);
+});
+
+test('isCashPaymentMethod detects cash labels and excludes mixed or non-cash methods', () => {
+  assert.equal(isCashPaymentMethod('Dinheiro'), true);
+  assert.equal(isCashPaymentMethod('Espécie'), true);
+  assert.equal(isCashPaymentMethod('Dinheiro em Espécie'), true);
+  assert.equal(isCashPaymentMethod('Pix'), false);
+  assert.equal(isCashPaymentMethod('Dinheiro (R$ 70,00) + Pix (R$ 110,00)'), false);
+});
+
+test('December Kit Natalino promotion activates strictly in December and matches stocked Kit Natalino SKU/names', () => {
+  assert.equal(CHRISTMAS_GIFT_SKU, 'KIT-NATALINO');
+  assert.equal(CHRISTMAS_GIFT_NAME, 'Kit Natalino');
+  assert.equal(isDecemberPromotionActive(new Date('2026-12-03T15:00:00Z')), true);
+  assert.equal(isDecemberPromotionActive(new Date('2026-11-30T15:00:00Z')), false);
+  assert.equal(isDecemberPromotionActive(new Date('2027-01-01T15:00:00Z')), false);
+
+  assert.equal(isChristmasGiftProductName('Kit Natalino'), true);
+  assert.equal(isChristmasGiftProductName('kit de natal embalagem'), true);
+  assert.equal(isChristmasGiftProductName('Colar Veneziana Prata 925'), false);
 });
 
 test('resolveOrderPaymentSplits calculates card fee only on card portion when split with Pix', () => {
@@ -388,6 +419,7 @@ test('resolveOrderPaymentSplits calculates card fee only on card portion when sp
   assert.equal(resolved.totalCardFee, 10.22);
   assert.equal(resolved.totalNetPaid, 289.78);
   assert.equal(resolved.pixPaidAmount, 100);
+  assert.equal(resolved.cashPaidAmount, 0);
 
   const formattedSingle = formatMixedPaymentMethod([
     {
@@ -398,6 +430,7 @@ test('resolveOrderPaymentSplits calculates card fee only on card portion when sp
       feePercent: 0,
       installments: 1,
       isPix: true,
+      isCash: false,
       isCreditCard: false,
     },
   ]);

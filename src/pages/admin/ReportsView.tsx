@@ -1,12 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Database, Download } from 'lucide-react';
 import {
   ReportsSkeleton,
   TopProgressBar,
 } from '../../components/admin/MotionPrimitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
-import type { OrderRecord } from '../../types/wh.ts';
-import { downloadCSV, formatBRL, formatDateBR } from '../../utils/format.ts';
+import type {
+  FinancialEntryRecord,
+  InvestmentRecord,
+  OrderRecord,
+  ProductRecord,
+  StockMovementRecord,
+} from '../../types/wh.ts';
+import {
+  downloadCSV,
+  downloadExcelWorkbook,
+  downloadJSON,
+  formatBRL,
+  formatDateBR,
+  ORDER_STATUS_LABELS,
+  PAYMENT_STATUS_LABELS,
+} from '../../utils/format.ts';
 
 interface ReportsResponse {
   periodSummary: {
@@ -47,8 +61,49 @@ interface ReportsResponse {
   paidOrders: OrderRecord[];
 }
 
+interface FullExportResponse {
+  exportedAt: string;
+  storeSettings: {
+    storeName: string;
+    whatsappNumber: string;
+    bankBalance: number;
+    cashBalance: number;
+  };
+  summary: {
+    productsCount: number;
+    totalUnitsInStock: number;
+    stockCostTotal: number;
+    stockSaleTotal: number;
+    registeredSalesCount: number;
+    totalRevenue: number;
+    totalProfit: number;
+    openReceivables: number;
+    customersCount: number;
+    totalInvested: number;
+  };
+  products: ProductRecord[];
+  stockMovements: StockMovementRecord[];
+  orders: OrderRecord[];
+  customers: Array<{
+    id: number;
+    name: string;
+    phone: string;
+    preferences: string;
+    notes: string;
+    ordersCount: number;
+    paidOrdersCount: number;
+    totalSpent: number;
+    pendingBalance: number;
+    lastPurchaseAt: string | null;
+    createdAt: string;
+  }>;
+  financialEntries: FinancialEntryRecord[];
+  investments: InvestmentRecord[];
+}
+
 const PRESET_RANGES = [
   { label: 'Tudo 2026', start: '2026-08-01', end: '2026-12-31' },
+  { label: 'Dez/26', start: '2026-12-01', end: '2026-12-31' },
   { label: 'Nov/26', start: '2026-11-01', end: '2026-11-30' },
   { label: 'Out/26', start: '2026-10-01', end: '2026-10-31' },
   { label: 'Set/26', start: '2026-09-01', end: '2026-09-30' },
@@ -61,6 +116,7 @@ export function ReportsView() {
   const [endDate, setEndDate] = useState('2026-12-31');
   const [data, setData] = useState<ReportsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingFull, setExportingFull] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadReports = useCallback(async () => {
@@ -120,9 +176,203 @@ export function ReportsView() {
     );
   };
 
+  const handleExportFullSystem = async (format: 'excel' | 'json') => {
+    setExportingFull(true);
+    setError(null);
+    try {
+      const full = await apiFetch<FullExportResponse>('/api/admin/reports/full-export');
+      const stamp = new Date().toISOString().slice(0, 10);
+
+      if (format === 'json') {
+        downloadJSON(`wh-store-backup-completo-${stamp}.json`, full);
+        return;
+      }
+
+      downloadExcelWorkbook(`wh-store-sistema-completo-${stamp}.xls`, [
+        {
+          name: 'Resumo Geral',
+          headers: ['Indicador', 'Valor'],
+          rows: [
+            ['Loja', full.storeSettings.storeName],
+            ['Data da Exportação', formatDateBR(full.exportedAt)],
+            ['Valor em Conta (Pix)', Number(full.storeSettings.bankBalance.toFixed(2))],
+            ['Dinheiro em Espécie', Number(full.storeSettings.cashBalance.toFixed(2))],
+            [
+              'Saldo Total (Pix + Espécie)',
+              Number((full.storeSettings.bankBalance + full.storeSettings.cashBalance).toFixed(2)),
+            ],
+            ['Contas a Receber (Fiado/Aberto)', Number(full.summary.openReceivables.toFixed(2))],
+            ['Vendas Registradas', full.summary.registeredSalesCount],
+            ['Faturamento Total', Number(full.summary.totalRevenue.toFixed(2))],
+            ['Lucro Estimado Total', Number(full.summary.totalProfit.toFixed(2))],
+            ['SKUs Cadastrados', full.summary.productsCount],
+            ['Unidades em Estoque', full.summary.totalUnitsInStock],
+            ['Capital em Estoque (Custo)', Number(full.summary.stockCostTotal.toFixed(2))],
+            ['Potencial em Estoque (Venda)', Number(full.summary.stockSaleTotal.toFixed(2))],
+            ['Clientes Cadastrados', full.summary.customersCount],
+            ['Total Investido', Number(full.summary.totalInvested.toFixed(2))],
+          ],
+        },
+        {
+          name: 'Vendas e Pedidos',
+          headers: [
+            'Código',
+            'Data',
+            'Cliente',
+            'Telefone',
+            'Peças',
+            'Status Pedido',
+            'Status Pagamento',
+            'Forma Pagamento',
+            'Subtotal',
+            'Desconto',
+            'Frete',
+            'Total',
+            'Pago Líquido',
+            'Restante Fiado',
+            'Custo',
+            'Lucro Est.',
+            'Estoque Baixado',
+          ],
+          rows: full.orders.map((o) => [
+            o.orderCode,
+            formatDateBR(o.saleDate || o.createdAt),
+            o.customerName,
+            o.customerPhone,
+            o.itemsSummary,
+            ORDER_STATUS_LABELS[o.status] || o.status,
+            PAYMENT_STATUS_LABELS[o.paymentStatus] || o.paymentStatus,
+            o.paymentMethod,
+            Number(o.subtotal.toFixed(2)),
+            Number(o.discount.toFixed(2)),
+            Number(o.shippingCost.toFixed(2)),
+            Number(o.totalAmount.toFixed(2)),
+            Number(o.paidAmount.toFixed(2)),
+            Number(o.remainingAmount.toFixed(2)),
+            Number(o.totalCost.toFixed(2)),
+            Number(o.estimatedProfit.toFixed(2)),
+            o.stockDeducted ? 'Sim' : 'Não',
+          ]),
+        },
+        {
+          name: 'Estoque e Produtos',
+          headers: [
+            'SKU',
+            'Nome',
+            'Categoria Vitrine',
+            'Categoria Estoque',
+            'Garantia',
+            'Custo',
+            'Preço Sugerido',
+            'Preço Venda',
+            'Lucro Unitário',
+            'Margem %',
+            'Comprados',
+            'Vendidos',
+            'Disponível',
+            'Na Vitrine',
+            'Ativo',
+          ],
+          rows: full.products.map((p) => [
+            p.sku,
+            p.name,
+            p.category,
+            p.stockCategory || p.category,
+            p.warrantyCode,
+            Number(p.costPrice.toFixed(2)),
+            Number(p.suggestedPrice.toFixed(2)),
+            Number(p.salePrice.toFixed(2)),
+            Number(p.unitProfit.toFixed(2)),
+            Number(p.marginPercent.toFixed(1)),
+            p.purchasedQty,
+            p.soldQty,
+            p.stockQty,
+            p.inCatalog ? 'Sim' : 'Não',
+            p.active ? 'Sim' : 'Não',
+          ]),
+        },
+        {
+          name: 'Clientes',
+          headers: [
+            'Nome',
+            'WhatsApp',
+            'Compras',
+            'Compras Pagas',
+            'Total Gasto',
+            'Saldo Fiado em Aberto',
+            'Última Compra',
+            'Preferências',
+            'Observações',
+          ],
+          rows: full.customers.map((c) => [
+            c.name,
+            c.phone,
+            c.ordersCount,
+            c.paidOrdersCount,
+            Number(c.totalSpent.toFixed(2)),
+            Number(c.pendingBalance.toFixed(2)),
+            c.lastPurchaseAt ? formatDateBR(c.lastPurchaseAt) : '—',
+            c.preferences,
+            c.notes,
+          ]),
+        },
+        {
+          name: 'Financeiro',
+          headers: ['Data / Venc.', 'Tipo', 'Categoria', 'Descrição', 'Pagamento', 'Situação', 'Valor', 'Custo CMV'],
+          rows: full.financialEntries.map((f) => [
+            formatDateBR(f.dueDate || f.createdAt),
+            f.type,
+            f.category,
+            f.description,
+            f.paymentMethod,
+            f.status,
+            Number(f.amount.toFixed(2)),
+            Number(f.costAmount.toFixed(2)),
+          ]),
+        },
+        {
+          name: 'Investimentos e Mov.',
+          headers: [
+            'Origem',
+            'Data',
+            'Fornecedor / Produto',
+            'Descrição / Motivo',
+            'Pagamento / Tipo',
+            'Parcelas / Saldo',
+            'Valor / Qtd',
+          ],
+          rows: [
+            ...full.investments.map((inv) => [
+              'Investimento',
+              formatDateBR(inv.investmentDate),
+              inv.supplier,
+              inv.description,
+              inv.paymentInfo,
+              inv.installmentsPeriod || `${inv.installmentsCount}x`,
+              Number(inv.totalAmount.toFixed(2)),
+            ]),
+            ...full.stockMovements.map((m) => [
+              'Mov. Estoque',
+              formatDateBR(m.createdAt),
+              m.productName,
+              m.reason,
+              m.type,
+              `${m.previousStock} -> ${m.newStock}`,
+              m.quantity,
+            ]),
+          ],
+        },
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao exportar backup completo.');
+    } finally {
+      setExportingFull(false);
+    }
+  };
+
   return (
     <div className="space-y-4 sm:space-y-6">
-      <TopProgressBar active={loading} />
+      <TopProgressBar active={loading || exportingFull} />
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4">
         <div>
           <h1 className="text-lg sm:text-2xl font-semibold text-zinc-950 tracking-tight">
@@ -170,7 +420,7 @@ export function ReportsView() {
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleExportSalesCSV}
@@ -188,6 +438,24 @@ export function ReportsView() {
             >
               <Download className="h-3.5 w-3.5" />
               Margens CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportFullSystem('excel')}
+              disabled={exportingFull}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-lg bg-emerald-700 text-white text-[11px] sm:text-xs font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+            >
+              <Database className="h-3.5 w-3.5" />
+              {exportingFull ? 'Exportando...' : 'Sistema Completo Excel'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportFullSystem('json')}
+              disabled={exportingFull}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-lg border border-zinc-300 bg-white text-zinc-900 text-[11px] sm:text-xs font-semibold hover:bg-zinc-50 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5 text-zinc-700" />
+              Backup JSON
             </button>
           </div>
         </div>
